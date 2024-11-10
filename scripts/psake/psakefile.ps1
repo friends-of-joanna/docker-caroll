@@ -97,6 +97,15 @@ task make-perfectdark -depends "root" -preAction {
     $env:task_make_perfectdark = "pass"
 }
 
+<#
+copy-n64rom-to-pcbasedir
+#>
+task copy-n64rom-to-pcbasedir -action {
+  pushd $env:PD
+    cp build/ntsc-final/pd.z64 $script:PDDEST/pd.ntsc-final.z64 || write-error "Failed to copy pd.z64"
+  popd
+}
+
 task archive-perfectdark -depends "make-xdeltapatch" -preaction {
     $env:task_archive_perfectdark = "fail"
     pushd $env:PD
@@ -183,5 +192,7 @@ task make-gepdbundle -depends "mouseinjector", "root" -action {
 task clean -depends "clean-mouseinjector", "clean-perfectdark"
 task mouseinjector -depends "clean-mouseinjector", "make-mouseinjector"
 task pd -depends "clean-perfectdark", "make-perfectdark", "make-xdeltapatch"
+# mod: friends of joanna
+task foj  -depends "clean-perfectdark","make-perfectdark", "copy-n64rom-to-pcbasedir" 
 task pda -depends "pd", "archive-perfectdark"
 task bundle -depends "pda", "make-gepdbundle"

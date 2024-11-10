@@ -103,6 +103,9 @@ class PDEnv:
       'GEPD_ARCHIVE' : "/app/gepd_archive",
       'GEPD_TARGET' : "/app/gepd_target",
 
+
+      'PDDEST' : "/app/pddest",
+
       "LEYLINELIB": "/app/leylinelib",
 
       # system env
@@ -119,7 +122,8 @@ class PDEnv:
       "FOV",
       "GEMUZZLE",
       "PD_DECOMP",
-      "GEPD_SAVE_DIR"
+      "GEPD_SAVE_DIR",
+      "PDDEST"
     ] + [a for a in os.environ.keys() if ("DEBUG" in a or "PD" in a or "PC" in a or "GE" in a or "DECOMP" in a or "ENABLE" in a or "USB" in a or "BUILD" in a ) and a not in self._pd_env_vars]
 
     # NOTE: check that environment variables above are set
@@ -154,6 +158,8 @@ class PDEnv:
 
       'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
 
+      'PDDEST': get_env('PDDEST', f"{Path("~/.local/share/perfectdark-friends-of-joanna/data/").expanduser().resolve()}"),
+
       # ssh
       # 'SSH_AUTH_SOCK' : get_env('SSH_AUTH_SOCK')
     }
@@ -172,6 +178,7 @@ class PDEnv:
       self._pd_env_paths['PDSHARE']: "/app/share",
       self._pd_env_paths['PDTOOLS']: "/app/pdtools",
       self._pd_env_paths['LEYLINELIB']: "/usr/lib/python3/dist-packages",
+      self._pd_env_paths['PDDEST']: "/app/pddest",
 
       # resource mounts
       # self._pd_env_paths['GEPD_ZIP']: "/app/gepd.zip",
@@ -187,6 +194,7 @@ class PDEnv:
       'PD_HOST' : self._pd_env_paths['PD'],
       'PDSHARE' : self.get_pd_mount('PDSHARE'),
       'PDPYTHON' : self.get_pd_mount('PDPYTHON'),
+      'PDDEST' : self.get_pd_mount('PDDEST'),
       # 'GEPD_TARGET_HOST': self._pd_env_paths['GEPD_TARGET'],
       # 'GEPD_ARCHIVE_HOST': self._pd_env_paths['GEPD_ARCHIVE'],
     })
