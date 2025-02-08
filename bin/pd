@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 import getopt
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,
     handlers=[logging.StreamHandler(sys.stderr)]
 )
 get_env = os.environ.get
@@ -409,8 +409,9 @@ def container_cmd(image_name = IMAGE_NAME,
     ])
     if stdout_null:
       container_command = f"{container_command} > /dev/null"
+    retval = runner(container_command, shell=True)
     logging.debug(container_command)
-    return runner(container_command, shell=True)
+    return retval
 
 
 def add_current_user(**kwargs):
@@ -484,4 +485,5 @@ if __name__ == "__main__":
       logging.error(f"Failed to parse cli args: {ex}")
       raise
     pd_cli(command=command, params=args)
+    print(args)
     print_host_env()

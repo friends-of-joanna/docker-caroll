@@ -193,6 +193,6 @@ task clean -depends "clean-mouseinjector", "clean-perfectdark"
 task mouseinjector -depends "clean-mouseinjector", "make-mouseinjector"
 task pd -depends "clean-perfectdark", "make-perfectdark", "make-xdeltapatch"
 # mod: friends of joanna
-task foj  -depends "clean-perfectdark","make-perfectdark", "copy-n64rom-to-pcbasedir" 
+task foj  -depends "make-perfectdark", "copy-n64rom-to-pcbasedir" 
 task pda -depends "pd", "archive-perfectdark"
 task bundle -depends "pda", "make-gepdbundle"
