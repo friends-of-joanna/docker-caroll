@@ -9,10 +9,64 @@ import sys
 import shutil
 from pathlib import Path
 import getopt
+import argparse
 logging.basicConfig(
     level=logging.DEBUG,
     handlers=[logging.StreamHandler(sys.stderr)]
 )
+
+parser = argparse.ArgumentParser(description='Perfect Dark Build tools CLI')
+
+parser.add_argument(
+    'command',
+    type=str,
+    default='bash',
+    help='pd buildtools command to run'
+)
+
+parser.add_argument('--jobs', '-j', type=int, default=-1, help='number of jobs to run in parallel')
+
+parser.add_argument("--clean", action="store_true", help="clean build dir before building")
+
+def get_pdroot(path: Path = os.getcwd()) -> Path:
+    """
+    Given a detected os.getcwd(),
+    go updir until the 'root' of the pd project is found
+
+    """
+    path = Path(path).expanduser().resolve()
+
+    def is_pdroot(path: Path) -> bool:
+        """
+        Pretty sure that Makefile is forever in this project
+
+        this is a shameful, but good-enough check
+        to get reasonable confidence that we're in a perfect-dark project
+        """
+
+        return Path("makefile") or Path(path / "Makefile").exists() and\
+            Path(path / "stagetable.txt").exists() and\
+            Path(path / "checksums.ntsc-beta.md5")
+    my_ex = Exception("Not in a pd project!")
+    if f'{path}' == "/":
+        raise my_ex
+    if is_pdroot(path):
+        return path
+    return get_pdroot(path / "..")
+
+parser.add_argument(
+    '--root',
+    type=str,
+    default=get_pdroot(os.getcwd()),
+    help='root of Perfect Dark project'
+)
+
+argparseargs = parser.parse_args()
+
+if argparseargs.jobs == -1:
+  argparseargs.jobs = os.cpu_count()
+
+
 get_env = os.environ.get
 
 get_opt = getopt.getopt
@@ -231,31 +285,7 @@ def get_docker_caroll_root():
     return Path(__file__).parents[0]
 
 
-def get_pdroot(path: Path = os.getcwd()) -> Path:
-    """
-    Given a detected os.getcwd(),
-    go updir until the 'root' of the pd project is found
 
-    """
-    path = Path(path).expanduser().resolve()
-
-    def is_pdroot(path: Path) -> bool:
-        """
-        Pretty sure that Makefile is forever in this project
-
-        this is a shameful, but good-enough check
-        to get reasonable confidence that we're in a perfect-dark project
-        """
-
-        return Path("makefile") or Path(path / "Makefile").exists() and\
-            Path(path / "stagetable.txt").exists() and\
-            Path(path / "checksums.ntsc-beta.md5")
-    my_ex = Exception("Not in a pd project!")
-    if f'{path}' == "/":
-        raise my_ex
-    if is_pdroot(path):
-        return path
-    return get_pdroot(path / "..")
 
 
 # ==== Commands ====
@@ -475,15 +505,56 @@ def pd_cli(
       return r
 
 
+def cmd_build_port(**kwargs):
+  # recreate cmake unix makefiles
+  # rm -rf build
+  # cmake -Bbuild . -G"Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug
+  if kwargs.get("clean"):
+    subprocess.check_call([
+      'rm',
+      '-rf',
+      'build'
+    ], cwd=Path(kwargs['root']).expanduser().resolve())
+    subprocess.check_call([
+      'cmake',
+      '-Bbuild',
+      '.',
+      '-GUnix Makefiles',
+      '-DCMAKE_BUILD_TYPE=Debug'
+    ], cwd=Path(kwargs['root']).expanduser().resolve())
+  # rebuild command
+  # cmake --build build --target pd -j24 --clean-first
+  subprocess.check_call([
+    'cmake',
+    '--build',
+    'build',
+    '--target',
+    'pd',
+    f'-j{kwargs["jobs"]}',
+  ], cwd=Path(kwargs['root']).expanduser().resolve())
+  print("cmd_build_port:", kwargs)
+
+commands = {
+  'build-port' : cmd_build_port,
+}
+
 if __name__ == "__main__":
 
     print_host_env()
     command = None
-    try:
-      command, args = parse_pd_cli_args()
-    except Exception as ex:
-      logging.error(f"Failed to parse cli args: {ex}")
-      raise
-    pd_cli(command=command, params=args)
-    print(args)
-    print_host_env()
+    # I don't even want to bothher with the getopt-centered parser for pc port builds
+    if argparseargs.command not in ['psake', 'bash']:
+      args = argparseargs
+      command = args.command
+      if command not in commands:
+        raise Exception(f"command {command} not found")
+      commands[command](**args.__dict__)
+    else:
+      try:
+        command, args = parse_pd_cli_args()
+      except Exception as ex:
+        logging.error(f"Failed to parse cli args: {ex}")
+        raise
+      pd_cli(command=command, params=args)
+      print(args)
+      print_host_env()
