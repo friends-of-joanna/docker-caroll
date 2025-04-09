@@ -28,6 +28,8 @@ parser.add_argument('--jobs', '-j', type=int, default=-1, help='number of jobs t
 
 parser.add_argument("--clean", action="store_true", help="clean build dir before building")
 
+parser.add_argument("--tasklist", type=str, default="make-perfectdark", help="comma-separated list of tasks to run")
+
 def get_pdroot(path: Path = os.getcwd()) -> Path:
     """
     Given a detected os.getcwd(),
@@ -62,6 +64,12 @@ parser.add_argument(
 )
 
 argparseargs = parser.parse_args()
+
+if argparseargs.root:
+  os.environ['PD'] = argparseargs.root.__str__()
+
+if argparseargs.tasklist:
+  argparseargs.tasklist = [p for p in argparseargs.tasklist.split(",")]
 
 if argparseargs.jobs == -1:
   argparseargs.jobs = os.cpu_count()
