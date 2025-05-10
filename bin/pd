@@ -30,6 +30,8 @@ parser.add_argument("--clean", action="store_true", help="clean build dir before
 
 parser.add_argument("--tasklist", type=str, default="make-perfectdark", help="comma-separated list of tasks to run")
 
+parser.add_argument("--properties", type=str, default="", help="comma-separated list of properties to set")
+
 def get_pdroot(path: Path = os.getcwd()) -> Path:
     """
     Given a detected os.getcwd(),
@@ -65,11 +67,17 @@ parser.add_argument(
 
 argparseargs = parser.parse_args()
 
+if argparseargs.properties:
+    properties = argparseargs.properties.split(',')
+    argparseargs.properties = {prop.split('=')[0]: prop.split('=')[1] for prop in properties}
+else: argparseargs.properties = {}
+
 if argparseargs.root:
   os.environ['PD'] = argparseargs.root.__str__()
 
 if argparseargs.tasklist:
   argparseargs.tasklist = [p for p in argparseargs.tasklist.split(",")]
+else: argparseargs.tasklist = []
 
 if argparseargs.jobs == -1:
   argparseargs.jobs = os.cpu_count()
@@ -93,51 +101,6 @@ assert container_manager, "OCI container manager neither declared nor detected."
 
 
 args = {}
-
-def parse_pd_cli_args():
-  global args
-  cli_args = sys.argv[1:]
-  args = {
-    'command': 'bash',
-    'params' : {},
-    'tasklist': ['make-perfectdark'],
-    'properties' : {}
-  }
-  try:
-    command = None
-    try: command = cli_args[0]
-    except: pass
-    if not command:
-      command = args['command']
-    cli_args = cli_args[1:]
-    assert type(command) ==  str, "must include valid command."
-    args['command'] = command
-  except:
-    raise
-
-  oplist = []
-  try:
-    oplist, params = get_opt(cli_args, "", ["tasklist=", "properties="])
-    logging.debug(f'oplist: {oplist}')
-    logging.debug(f'params: {params}')
-    for o in oplist:
-      if o and o[0] == '--tasklist':
-        args['tasklist'] = [ p for p in o[1].split(",") ]
-      if o and o[0] == '--properites':
-        temp = [p for p in o[1]]
-        temp2 = {}
-        for t in temp:
-          temp2[t.split('=')[0]] = t.split('=')[1]
-        args['properties'] = temp2
-        del(temp2)
-        del(temp)
-
-    args['params'] = params
-    return command, args
-  except Exception as ex:
-    logging.error(ex)
-    # usage()
-    raise
 
 
 class PDEnv:
@@ -559,7 +522,7 @@ if __name__ == "__main__":
       commands[command](**args.__dict__)
     else:
       try:
-        command, args = parse_pd_cli_args()
+        command, args = argparseargs.command, vars(argparseargs)
       except Exception as ex:
         logging.error(f"Failed to parse cli args: {ex}")
         raise
