@@ -189,10 +189,18 @@ task make-gepdbundle -depends "mouseinjector", "root" -action {
     $env:task_make_gepdbundle = "pass"
 }
 
+task make-moddir -action {
+
+  $env:task_make_moddir = "fail"
+  /app/python/mk-moddir || write-error "mk-moddir-failed"
+  $env:task_make_moddir = "pass"
+
+}
+
 task clean -depends "clean-mouseinjector", "clean-perfectdark"
 task mouseinjector -depends "clean-mouseinjector", "make-mouseinjector"
 task pd -depends "clean-perfectdark", "make-perfectdark", "make-xdeltapatch"
 # mod: friends of joanna
-task foj  -depends "make-perfectdark", "copy-n64rom-to-pcbasedir" 
+task foj  -depends "make-perfectdark", "make-moddir" 
 task pda -depends "pd", "archive-perfectdark"
 task bundle -depends "pda", "make-gepdbundle"
