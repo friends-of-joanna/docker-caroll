@@ -491,7 +491,8 @@ def cmd_build_port(**kwargs):
       '-Bbuild',
       '.',
       '-GUnix Makefiles',
-      '-DCMAKE_BUILD_TYPE=Debug'
+      '-DCMAKE_BUILD_TYPE=Debug',
+      '-DDPRINT=1'
     ], cwd=Path(kwargs['root']).expanduser().resolve())
   # rebuild command
   # cmake --build build --target pd -j24 --clean-first
