@@ -32,6 +32,12 @@ parser.add_argument("--tasklist", type=str, default="make-perfectdark", help="co
 
 parser.add_argument("--properties", type=str, default="", help="comma-separated list of properties to set")
 
+# add --i386
+parser.add_argument("--i386", action="store_true", help="use i386 architecture")
+
+# add --debug
+parser.add_argument("--debug", action="store_true", help="use debug build")
+
 def get_pdroot(path: Path = os.getcwd()) -> Path:
     """
     Given a detected os.getcwd(),
@@ -481,29 +487,33 @@ def cmd_build_port(**kwargs):
   # rm -rf build
   # cmake -Bbuild . -G"Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug
   if kwargs.get("clean"):
-    subprocess.check_call([
-      'rm',
-      '-rf',
-      'build'
-    ], cwd=Path(kwargs['root']).expanduser().resolve())
-    subprocess.check_call([
+    cleancmd = ['rm', '-rf', 'build']
+    subprocess.check_call(cleancmd, cwd=Path(kwargs['root']).expanduser().resolve())
+    makefilescmd = [
       'cmake',
       '-Bbuild',
       '.',
       '-GUnix Makefiles',
       '-DCMAKE_BUILD_TYPE=Debug',
-      '-DDPRINT=1'
-    ], cwd=Path(kwargs['root']).expanduser().resolve())
+    ]
+    if kwargs.get("i386"):
+      makefilescmd.append('-DCMAKE_C_FLAGS=-m32')
+      makefilescmd.append('-DCMAKE_CXX_FLAGS=-m32')
+    if kwargs.get("debug"):
+      makefilescmd.append('-DCMAKE_BUILD_TYPE=Debug')
+      makefilescmd.append('-DDPRINT=1')
+    subprocess.check_call(makefilescmd, cwd=Path(kwargs['root']).expanduser().resolve())
   # rebuild command
   # cmake --build build --target pd -j24 --clean-first
-  subprocess.check_call([
+  buildcmd = [
     'cmake',
     '--build',
     'build',
     '--target',
     'pd',
     f'-j{kwargs["jobs"]}',
-  ], cwd=Path(kwargs['root']).expanduser().resolve())
+  ]
+  subprocess.check_call(buildcmd, cwd=Path(kwargs['root']).expanduser().resolve())
   print("cmd_build_port:", kwargs)
 
 commands = {
