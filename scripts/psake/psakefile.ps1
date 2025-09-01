@@ -197,10 +197,18 @@ task make-moddir -action {
 
 }
 
+task install-foj -depends "make-moddir" -action {
+  $env:task_install_foj = "fail"
+  pushd $env:PD
+    rsync -va --delete build/$env:ROMID/mod $env:PD_MODDIR/mod_fojo || write-error "Failed to copy mod files"
+  popd
+  $env:task_install_foj = "pass"
+}
+
 task clean -depends "clean-mouseinjector", "clean-perfectdark"
 task mouseinjector -depends "clean-mouseinjector", "make-mouseinjector"
 task pd -depends "clean-perfectdark", "make-perfectdark", "make-xdeltapatch"
 # mod: friends of joanna
-task foj  -depends "make-perfectdark", "make-moddir" 
+task foj  -depends "make-perfectdark", "make-moddir","install-foj"
 task pda -depends "pd", "archive-perfectdark"
 task bundle -depends "pda", "make-gepdbundle"

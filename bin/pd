@@ -110,132 +110,78 @@ args = {}
 
 
 class PDEnv:
-  def __init__(self):
-    # mounts and environemnt varialbes as they appear in OCI container
-    self._pd_env_vars = {
+    def __init__(self):
+        # Set up environment variables with defaults
+        self._pd_env_vars = {
+            "PD": "/app/perfect-dark",
+            'PIRACYCHECKS': get_env('PIRACYCHECKS', '1'),
+            'MATCHING': get_env('MATCHING', '1'),
+            'COMPILER': get_env('COMPILER', 'ido'),
+            'ROMID': get_env('ROMID', 'ntsc-final'),
+            'PDTOOLS': "/app/pdtools",
+            "MOUSEINJECTOR": "/app/MouseInjector",
+            'MINGWDIR': '/usr/bin',
+            'CC': '/usr/bin/i686-w64-mingw32-gcc-win32',
+            'WINDRES': "/usr/bin/i686-w64-mingw32-windres",
+            'GEPD_ZIP': "/app/gepd.zip",
+            'GEPD_ARCHIVE': "/app/gepd_archive",
+            'GEPD_TARGET': "/app/gepd_target",
+            "PD_MODDIR": "/app/pd_moddir",
+            'PDDEST': "/app/pddest",
+            "LEYLINELIB": "/app/leylinelib",
+            "SSH_AUTH_SOCK": '/ssh-agent',
+        }
 
-      # ryan / perfect-dark
-      "PD": "/app/perfect-dark",
-      'PIRACYCHECKS': get_env('PIRACYCHECKS', '1'),
-      'MATCHING': get_env('MATCHING', '1'),
-      'COMPILER': get_env('COMPILER', 'ido'),
-      'ROMID': get_env('ROMID', 'ntsc-final'),
-      'PDTOOLS': "/app/pdtools",
+        # Allowlist for environment variables
+        self.allowedEnvironmentVars = [
+            "DEBUG", "DEBUG_BUILD", "SPEEDRUN_BUILD", "DECOMP_BUILD", "MI",
+            "PROFILING", "FOV", "GEMUZZLE", "PD_DECOMP", "GEPD_SAVE_DIR", "PDDEST"
+        ] + [
+            a for a in os.environ.keys()
+            if any(x in a for x in ["DEBUG", "PD", "PC", "GE", "DECOMP", "ENABLE", "USB", "BUILD"])
+            and a not in self._pd_env_vars
+        ]
 
-      # catherine / MouseInjector
-      # These are meant to be passed as-is to the container
-      # to override the windows-bits in the makefile
-      "MOUSEINJECTOR":  "/app/MouseInjector",
-      'MINGWDIR' :  '/usr/bin',
-      'CC' :  '/usr/bin/i686-w64-mingw32-gcc-win32',
-      'WINDRES': "/usr/bin/i686-w64-mingw32-windres",
+        # Paths used in the environment
+        self._pd_env_paths = {
+            'PD': get_env('PD'),
+            'PDTOOLS': get_env('PDTOOLS'),
+            'PD_MODDIR': get_env('PD_MODDIR'),
+            'PDPSAKE': get_env('PDPSAKE', f"{Path(__file__).parents[1].resolve()}/scripts/psake"),
+            'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__).parents[0].resolve()}"),
+            'PDSHARE': get_env('PDSHARE', f"{Path(__file__).parents[0].resolve()}/../share"),
+            'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
+            'PDDEST': get_env('PDDEST', f"{Path('~/.local/share/perfectdark-friends-of-joanna/data/').expanduser().resolve()}"),
+        }
 
-      'GEPD_ZIP' : "/app/gepd.zip",
-      'GEPD_ARCHIVE' : "/app/gepd_archive",
-      'GEPD_TARGET' : "/app/gepd_target",
+        # Mounts for the container
+        self._pd_mounts = {
+            self._pd_env_paths['PD']: '/app/perfect-dark',
+            self._pd_env_paths['PDPSAKE']: "/app/psake",
+            self._pd_env_paths['PDPYTHON']: "/app/python",
+            self._pd_env_paths['PDSHARE']: "/app/share",
+            self._pd_env_paths['PDTOOLS']: "/app/pdtools",
+            self._pd_env_paths['LEYLINELIB']: "/usr/lib/python3/dist-packages",
+            self._pd_env_paths['PDDEST']: "/app/pddest",
+            self._pd_env_paths['PD_MODDIR']: "/app/pd_moddir",
+        }
 
+        # Add container-only variables
+        self._pd_env_vars.update({
+            'PD_HOST': self._pd_env_paths['PD'],
+            'PDSHARE': self.get_pd_mount('PDSHARE'),
+            'PDPYTHON': self.get_pd_mount('PDPYTHON'),
+            'PDDEST': self.get_pd_mount('PDDEST'),
+        })
 
-      'PDDEST' : "/app/pddest",
+        # Add allowed environment variables from the host
+        for a in self.allowedEnvironmentVars:
+            v = get_env(a)
+            if v:
+                self._pd_env_vars[a] = v
 
-      "LEYLINELIB": "/app/leylinelib",
-
-      # system env
-      "SSH_AUTH_SOCK":  '/ssh-agent',
-    }
-
-    self.allowedEnvironmentVars =  [
-      "DEBUG",
-      "DEBUG_BUILD",
-      "SPEEDRUN_BUILD",
-      "DECOMP_BUILD",
-      "MI",
-      "PROFILING",
-      "FOV",
-      "GEMUZZLE",
-      "PD_DECOMP",
-      "GEPD_SAVE_DIR",
-      "PDDEST"
-    ] + [a for a in os.environ.keys() if ("DEBUG" in a or "PD" in a or "PC" in a or "GE" in a or "DECOMP" in a or "ENABLE" in a or "USB" in a or "BUILD" in a ) and a not in self._pd_env_vars]
-
-    # NOTE: check that environment variables above are set
-    # warn if not set. A lot of this is optional
-    for k,v in self._pd_env_vars.items():
-      try:
-        assert self._pd_env_vars[k], logging.warning(f"failed to detect environment variable value for {k}")
-      except: pass
-
-    self._pd_env_paths = {
-      # Used by Ryan's pdtools. I'm using it to pick up the mount dir
-      # for perfect-dark builds
-      #~/src/perfect-dark
-      'PD' : get_env('PD'),
-      'PDTOOLS': get_env('PDTOOLS'),
-
-      # Mouse Injector dir
-      # ~/src/MouseInjectorPlugin
-      # "MOUSEINJECTOR" : get_env('MOUSEINJECTOR'),
-
-      # psake content
-      # this is almost always just whatever is packaged with this repo
-      # but I was thinking of enabling an override
-      'PDPSAKE': get_env('PDPSAKE', f"{Path(__file__ ).parents[1].resolve()}/scripts/psake"),
-      'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__ ).parents[0].resolve()}"),
-      'PDSHARE': get_env('PDSHARE', f"{Path(__file__ ).parents[0].resolve()}/../share"),
-
-      # 'GEPD_ZIP': get_env('GEPD_ZIP'),
-      # 'GEPD_ARCHIVE': get_env('GEPD_ARCHIVE'),
-      # 'GEPD_TARGET': get_env('GEPD_TARGET'),
-      # 'GEPD_SAVE_DIR': get_env('GEPD_SAVE_DIR'),
-
-      'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
-
-      'PDDEST': get_env('PDDEST', f"{Path("~/.local/share/perfectdark-friends-of-joanna/data/").expanduser().resolve()}"),
-
-      # ssh
-      # 'SSH_AUTH_SOCK' : get_env('SSH_AUTH_SOCK')
-    }
-    # NOTE: check that environment variables above are set...or things will fail
-    for k,v in self._pd_env_paths.items():
-      assert self._pd_env_paths[k], logging.error(f"failed to detect environment variable value for {k}")
-
-    self._pd_mounts = {
-      # build mounts
-      self._pd_env_paths['PD'] : '/app/perfect-dark',
-      # self._pd_env_paths['MOUSEINJECTOR']: '/app/MouseInjector',
-
-      # tooling mounts
-      self._pd_env_paths['PDPSAKE']: "/app/psake",
-      self._pd_env_paths['PDPYTHON']: "/app/python",
-      self._pd_env_paths['PDSHARE']: "/app/share",
-      self._pd_env_paths['PDTOOLS']: "/app/pdtools",
-      self._pd_env_paths['LEYLINELIB']: "/usr/lib/python3/dist-packages",
-      self._pd_env_paths['PDDEST']: "/app/pddest",
-
-      # resource mounts
-      # self._pd_env_paths['GEPD_ZIP']: "/app/gepd.zip",
-      # self._pd_env_paths['GEPD_ARCHIVE']: "/app/gepd_archive",
-      # self._pd_env_paths['GEPD_TARGET']: "/app/gepd_target",
-
-      # system mount
-      # self._pd_env_paths['SSH_AUTH_SOCK']: "/ssh-agent"
-    }
-
-    self._pd_env_vars.update({
-      # container-only variable for marshing host-PD as data
-      'PD_HOST' : self._pd_env_paths['PD'],
-      'PDSHARE' : self.get_pd_mount('PDSHARE'),
-      'PDPYTHON' : self.get_pd_mount('PDPYTHON'),
-      'PDDEST' : self.get_pd_mount('PDDEST'),
-      # 'GEPD_TARGET_HOST': self._pd_env_paths['GEPD_TARGET'],
-      # 'GEPD_ARCHIVE_HOST': self._pd_env_paths['GEPD_ARCHIVE'],
-    })
-
-    for a in self.allowedEnvironmentVars:
-      if get_env(a):
-        self._pd_env_vars.update({a: get_env(a)})
-
-  def get_pd_mount(self, k):
-    return self._pd_mounts[self._pd_env_paths[k]]
+    def get_pd_mount(self, k):
+        return self._pd_mounts[self._pd_env_paths[k]]
 
 pd_env = PDEnv()
 
@@ -494,7 +440,6 @@ def cmd_build_port(**kwargs):
       '-Bbuild',
       '.',
       '-GUnix Makefiles',
-      '-DCMAKE_BUILD_TYPE=Debug',
     ]
     if kwargs.get("i386"):
       makefilescmd.append('-DCMAKE_C_FLAGS=-m32')
