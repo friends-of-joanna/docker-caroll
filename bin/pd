@@ -151,7 +151,7 @@ class PDEnv:
             'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__).parents[0].resolve()}"),
             'PDSHARE': get_env('PDSHARE', f"{Path(__file__).parents[0].resolve()}/../share"),
             'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
-            'PDDEST': get_env('PDDEST', f"{Path('~/.local/share/perfectdark-friends-of-joanna/data/').expanduser().resolve()}"),
+            'PDDEST': f"{Path(get_env('PD_BASEDIR')).expanduser().resolve()}",
         }
 
         # Mounts for the container
