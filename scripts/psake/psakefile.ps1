@@ -200,7 +200,7 @@ task make-moddir -action {
 task install-foj -depends "make-moddir" -action {
   $env:task_install_foj = "fail"
   pushd $env:PD
-    rsync -va --delete build/$env:ROMID/mod $env:PD_MODDIR/mod_fojo || write-error "Failed to copy mod files"
+    rsync -va --delete build/$env:ROMID/mod/ $env:PD_MODDIR/mod_fojo || write-error "Failed to copy mod files"
   popd
   $env:task_install_foj = "pass"
 }
