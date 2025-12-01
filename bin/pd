@@ -24,6 +24,8 @@ parser.add_argument(
     help='pd buildtools command to run'
 )
 
+parser.add_argument('args', nargs=argparse.REMAINDER, help="Arguments for the command")
+
 parser.add_argument('--jobs', '-j', type=int, default=-1, help='number of jobs to run in parallel')
 
 parser.add_argument("--clean", action="store_true", help="clean build dir before building")
@@ -428,6 +430,58 @@ def pd_cli(
       return r
 
 
+def cmd_rom(**kwargs):
+    # Add lib/packages/python to sys.path
+    # bin/pd is in bin/, so parents[1] is root
+    root_path = Path(__file__).parents[1]
+    lib_path = root_path / "lib/packages/python"
+    
+    # Add to sys.path so we can import leylinelib
+    if str(lib_path) not in sys.path:
+        sys.path.insert(0, str(lib_path))
+    
+    # Set up environment variables for leylinelib
+    # Use host paths where available
+    if 'PD' not in os.environ:
+        os.environ['PD'] = pd_env._pd_env_paths['PD']
+    if 'PDSHARE' not in os.environ:
+        os.environ['PDSHARE'] = pd_env._pd_env_paths['PDSHARE']
+    if 'PDPYTHON' not in os.environ:
+        os.environ['PDPYTHON'] = pd_env._pd_env_paths['PDPYTHON']
+    
+    # Use values from pd_env_vars for others, providing defaults if missing
+    # These are required by leylinelib/core.py assertions
+    for key in ['GEPD_TARGET', 'GEPD_ZIP', 'GEPD_ARCHIVE', 'MOUSEINJECTOR']:
+        if key not in os.environ:
+            if key in pd_env._pd_env_vars:
+                os.environ[key] = pd_env._pd_env_vars[key]
+            else:
+                # Provide dummy values for things that might not be critical for ROM tools
+                os.environ[key] = "/tmp/dummy"
+
+    try:
+        from leylinelib import pdrom
+    except ImportError as e:
+        print(f"Error importing pdrom: {e}")
+        print(f"sys.path: {sys.path}")
+        sys.exit(1)
+
+    # Prepare arguments for pdrom
+    # kwargs['args'] contains the list of arguments passed after 'rom'
+    # We need to set sys.argv so argparse in pdrom works correctly
+    sys.argv = ["pd rom"] + kwargs.get('args', [])
+    
+    # Run pdrom main
+    try:
+        ret = pdrom.main()
+        sys.exit(ret)
+    except SystemExit as e:
+        sys.exit(e.code)
+    except Exception as e:
+        print(f"Error running pdrom: {e}")
+        sys.exit(1)
+
+
 def cmd_build_port(**kwargs):
   # recreate cmake unix makefiles
   # rm -rf build
@@ -464,6 +518,7 @@ def cmd_build_port(**kwargs):
 
 commands = {
   'build-port' : cmd_build_port,
+  'rom': cmd_rom,
 }
 
 if __name__ == "__main__":
