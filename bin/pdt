@@ -12,6 +12,12 @@ import getopt
 import argparse
 import struct
 import re
+import zlib
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 logging.basicConfig(
     level=logging.DEBUG,
     handlers=[logging.StreamHandler(sys.stderr)]
@@ -527,6 +533,779 @@ def cmd_build_port(**kwargs):
   ]
   subprocess.check_call(buildcmd, cwd=Path(kwargs['root']).expanduser().resolve())
 
+# Tex2Png Logic
+TEXFORMAT_RGBA32     = 0x00
+TEXFORMAT_RGBA16     = 0x01
+TEXFORMAT_RGB24      = 0x02
+TEXFORMAT_RGB15      = 0x03
+TEXFORMAT_IA16       = 0x04
+TEXFORMAT_IA8        = 0x05
+TEXFORMAT_IA4        = 0x06
+TEXFORMAT_I8         = 0x07
+TEXFORMAT_I4         = 0x08
+TEXFORMAT_RGBA16_CI8 = 0x09
+TEXFORMAT_RGBA16_CI4 = 0x0a
+TEXFORMAT_IA16_CI8   = 0x0b
+TEXFORMAT_IA16_CI4   = 0x0c
+
+TEXCOMPMETHOD_UNCOMPRESSED0      = 0
+TEXCOMPMETHOD_UNCOMPRESSED1      = 1
+TEXCOMPMETHOD_HUFFMAN            = 2
+TEXCOMPMETHOD_HUFFMANPERHCHANNEL = 3
+TEXCOMPMETHOD_RLE                = 4
+TEXCOMPMETHOD_LOOKUP             = 5
+TEXCOMPMETHOD_HUFFMANLOOKUP      = 6
+TEXCOMPMETHOD_RLELOOKUP          = 7
+TEXCOMPMETHOD_HUFFMANBLUR        = 8
+TEXCOMPMETHOD_RLEBLUR            = 9
+
+g_TexFormatNumChannels = [4, 3, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+g_TexFormatHas1BitAlpha = [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+g_TexFormatChannelSizes = [256, 32, 256, 32, 256, 16, 8, 256, 16, 256, 16, 256, 16]
+g_TexFormatBitsPerPixel = [32, 16, 24, 15, 16, 8, 4, 8, 4, 16, 16, 16, 16]
+
+class BitStream:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+        self.accum_value = 0
+        self.accum_num_bits = 0
+
+    def read_bits(self, want_num_bits):
+        while self.accum_num_bits < want_num_bits:
+            if self.pos >= len(self.data):
+                self.accum_value = (self.accum_value << 8)
+            else:
+                self.accum_value = (self.accum_value << 8) | self.data[self.pos]
+                self.pos += 1
+            self.accum_num_bits += 8
+        
+        self.accum_num_bits -= want_num_bits
+        return (self.accum_value >> self.accum_num_bits) & ((1 << want_num_bits) - 1)
+
+    def align_byte(self):
+        if self.accum_num_bits == 0:
+            self.pos += 1
+        else:
+            self.accum_num_bits = 0
+
+def rzip_inflate(bs):
+    bs.accum_num_bits = 0
+    data = bs.data
+    pos = bs.pos
+    
+    if pos >= len(data):
+        return b""
+
+    if pos + 1 < len(data) and data[pos] == 0x11 and data[pos+1] == 0x72:
+        offset = 2
+        dobj = zlib.decompressobj(wbits=-15)
+        output = dobj.decompress(data[pos+offset:])
+        consumed = offset + len(data[pos+offset:]) - len(dobj.unused_data)
+        bs.pos += consumed
+        return output
+    elif pos + 1 < len(data) and data[pos] == 0x11 and data[pos+1] == 0x73:
+        offset = 5
+        dobj = zlib.decompressobj(wbits=-15)
+        output = dobj.decompress(data[pos+offset:])
+        consumed = offset + len(data[pos+offset:]) - len(dobj.unused_data)
+        bs.pos += consumed
+        return output
+    else:
+        print(f"Warning: Unknown rzip header {data[pos]:02x} {data[pos+1]:02x} at offset {pos}")
+        return b""
+
+def tex_inflate_huffman(bs, num_iterations, chan_size):
+    frequencies = []
+    for _ in range(chan_size):
+        frequencies.append(bs.read_bits(8))
+    
+    nodes = [[-1, -1] for _ in range(2048)]
+    
+    while True:
+        min_freq1 = 9999
+        min_freq2 = 9999
+        min_index1 = -1
+        min_index2 = -1
+        
+        for i in range(chan_size):
+            if frequencies[i] < min_freq1:
+                if min_freq2 < min_freq1:
+                    min_freq1 = frequencies[i]
+                    min_index1 = i
+                else:
+                    min_freq2 = frequencies[i]
+                    min_index2 = i
+            elif frequencies[i] < min_freq2:
+                min_freq2 = frequencies[i]
+                min_index2 = i
+        
+        if min_freq1 == 9999 or min_freq2 == 9999:
+            break
+            
+        sum_freq = frequencies[min_index1] + frequencies[min_index2]
+        if sum_freq == 0:
+            sum_freq = 1
+            
+        frequencies[min_index1] = 9999
+        frequencies[min_index2] = 9999
+        
+        root_index = -1
+        
+        if nodes[min_index1][0] < 0 and nodes[min_index1][1] < 0:
+            nodes[min_index1][0] = min_index1 + 10000
+            root_index = min_index1
+            frequencies[min_index1] = sum_freq
+            
+            if nodes[min_index2][0] < 0 and nodes[min_index2][1] < 0:
+                nodes[min_index1][1] = min_index2 + 10000
+            else:
+                nodes[min_index1][1] = min_index2
+        elif nodes[min_index2][0] < 0 and nodes[min_index2][1] < 0:
+            nodes[min_index2][0] = min_index2 + 10000
+            root_index = min_index2
+            frequencies[min_index2] = sum_freq
+            
+            if nodes[min_index1][0] < 0 and nodes[min_index1][1] < 0:
+                nodes[min_index2][1] = min_index1 + 10000
+            else:
+                nodes[min_index2][1] = min_index1
+        else:
+            root_index = 0
+            while nodes[root_index][0] >= 0 or nodes[root_index][1] >= 0 or frequencies[root_index] < 9999:
+                root_index += 1
+            
+            frequencies[root_index] = sum_freq
+            nodes[root_index][0] = min_index1
+            nodes[root_index][1] = min_index2
+
+    dst = []
+    for _ in range(num_iterations):
+        index_or_value = root_index
+        while index_or_value < 10000:
+            bit = bs.read_bits(1)
+            index_or_value = nodes[index_or_value][bit]
+        dst.append(index_or_value - 10000)
+    
+    return dst
+
+def tex_inflate_rle(bs, blocks_total):
+    bt_field_size = bs.read_bits(3)
+    rl_field_size = bs.read_bits(3)
+    block_size = bs.read_bits(4)
+    
+    cost = bt_field_size + rl_field_size + block_size + 1
+    fudge = 0
+    while cost > 0:
+        cost = cost - block_size - 1
+        fudge += 1
+        
+    dst = []
+    blocks_done = 0
+    
+    while blocks_done < blocks_total:
+        if bs.read_bits(1) == 0:
+            dst.append(bs.read_bits(block_size))
+            blocks_done += 1
+        else:
+            start_block_index = blocks_done - bs.read_bits(bt_field_size) - 1
+            run_num_blocks = bs.read_bits(rl_field_size) + fudge
+            
+            for i in range(run_num_blocks):
+                dst.append(dst[start_block_index + i])
+                blocks_done += 1
+            
+            dst.append(bs.read_bits(block_size))
+            blocks_done += 1
+            
+    return dst
+
+def tex_build_lookup(bs, bpp):
+    num_colours = bs.read_bits(11)
+    lookup = []
+    for _ in range(num_colours):
+        lookup.append(bs.read_bits(bpp))
+    return lookup
+
+def tex_read_uncompressed(bs, width, height, format):
+    dst = bytearray()
+    for y in range(height):
+        row_data = bytearray()
+        if format == TEXFORMAT_RGBA32:
+            for x in range(width):
+                val = (bs.read_bits(16) << 16) | bs.read_bits(16)
+                row_data.extend(val.to_bytes(4, 'big'))
+        elif format == TEXFORMAT_RGB24:
+            for x in range(width):
+                val = (bs.read_bits(24) << 8) | 0xff
+                row_data.extend(val.to_bytes(4, 'big'))
+        elif format in [TEXFORMAT_RGBA16, TEXFORMAT_IA16]:
+            for x in range(width):
+                val = bs.read_bits(16)
+                row_data.extend(val.to_bytes(2, 'big'))
+        elif format == TEXFORMAT_RGB15:
+            for x in range(width):
+                val = (bs.read_bits(15) << 1) | 1
+                row_data.extend(val.to_bytes(2, 'big'))
+        elif format in [TEXFORMAT_IA8, TEXFORMAT_I8]:
+            for x in range(width):
+                val = bs.read_bits(8)
+                row_data.append(val)
+        elif format in [TEXFORMAT_IA4, TEXFORMAT_I4]:
+            for x in range(0, width, 2):
+                val = bs.read_bits(8)
+                row_data.append(val)
+        dst.extend(row_data)
+    return dst
+
+def tex_blur(pixels, width, height, method, chan_size):
+    for y in range(height):
+        for x in range(width):
+            idx = y * width + x
+            cur = pixels[idx] + chan_size * 2
+            left = pixels[y * width + x - 1] if x > 0 else 0
+            above = pixels[(y - 1) * width + x] if y > 0 else 0
+            aboveleft = pixels[(y - 1) * width + x - 1] if x > 0 and y > 0 else 0
+            
+            val = 0
+            if method == 0:
+                val = (cur + left) % chan_size
+            elif method == 1:
+                val = (cur + above) % chan_size
+            elif method == 2:
+                val = (cur + aboveleft) % chan_size
+            elif method == 3:
+                val = (cur + (left + above - aboveleft)) % chan_size
+            elif method == 4:
+                val = (cur + ((above - aboveleft) // 2 + left)) % chan_size
+            elif method == 5:
+                val = (cur + ((left - aboveleft) // 2 + above)) % chan_size
+            elif method == 6:
+                val = (cur + ((left + above) // 2)) % chan_size
+            
+            pixels[idx] = val
+
+def tex_inflate_lookup_from_buffer(src, width, height, lookup, num_colours, format):
+    dst = bytearray()
+    if format in [TEXFORMAT_IA4, TEXFORMAT_I4]:
+        for y in range(height):
+            for x in range(0, width, 2):
+                idx1 = src[y * width + x]
+                val1 = lookup[idx1]
+                byte_val = (val1 << 4)
+                
+                if x + 1 < width:
+                    idx2 = src[y * width + x + 1]
+                    val2 = lookup[idx2]
+                    byte_val |= val2
+                
+                dst.append(byte_val)
+    else:
+        for y in range(height):
+            for x in range(width):
+                idx = src[y * width + x]
+                val = lookup[idx]
+                
+                if format == TEXFORMAT_RGBA32:
+                    dst.extend(val.to_bytes(4, 'big'))
+                elif format == TEXFORMAT_RGB24:
+                    dst.extend((val << 8 | 0xff).to_bytes(4, 'big'))
+                elif format in [TEXFORMAT_RGBA16, TEXFORMAT_IA16]:
+                    dst.extend(val.to_bytes(2, 'big'))
+                elif format == TEXFORMAT_RGB15:
+                    dst.extend(((val << 1) | 1).to_bytes(2, 'big'))
+                elif format in [TEXFORMAT_IA8, TEXFORMAT_I8]:
+                    dst.append(val)
+                    
+    return dst
+
+def tex_channels_to_pixels(src, width, height, format):
+    dst = bytearray()
+    mult = width * height
+    pos = 0
+    
+    if format == TEXFORMAT_RGBA32:
+        for y in range(height):
+            for x in range(width):
+                r = src[pos]
+                g = src[pos + mult]
+                b = src[pos + mult * 2]
+                a = src[pos + mult * 3]
+                dst.extend([r, g, b, a])
+                pos += 1
+    elif format == TEXFORMAT_RGB24:
+        for y in range(height):
+            for x in range(width):
+                r = src[pos]
+                g = src[pos + mult]
+                b = src[pos + mult * 2]
+                dst.extend([r, g, b, 0xff])
+                pos += 1
+    elif format == TEXFORMAT_RGBA16:
+        for y in range(height):
+            for x in range(width):
+                r = src[pos]
+                g = src[pos + mult]
+                b = src[pos + mult * 2]
+                a = src[pos + mult * 3]
+                val = (r << 11) | (g << 6) | (b << 1) | a
+                dst.extend(val.to_bytes(2, 'big'))
+                pos += 1
+    elif format == TEXFORMAT_IA16:
+        for y in range(height):
+            for x in range(width):
+                i = src[pos]
+                a = src[pos + mult]
+                val = (i << 8) | a
+                dst.extend(val.to_bytes(2, 'big'))
+                pos += 1
+    elif format == TEXFORMAT_RGB15:
+        for y in range(height):
+            for x in range(width):
+                r = src[pos]
+                g = src[pos + mult]
+                b = src[pos + mult * 2]
+                val = (r << 11) | (g << 6) | (b << 1) | 1
+                dst.extend(val.to_bytes(2, 'big'))
+                pos += 1
+    elif format == TEXFORMAT_IA8:
+        for y in range(height):
+            for x in range(width):
+                i = src[pos]
+                a = src[pos + mult]
+                val = (i << 4) | a
+                dst.append(val)
+                pos += 1
+    elif format == TEXFORMAT_I8:
+        for y in range(height):
+            for x in range(width):
+                dst.append(src[pos])
+                pos += 1
+    elif format == TEXFORMAT_IA4:
+        for y in range(height):
+            for x in range(0, width, 2):
+                i1 = src[pos]
+                a1 = src[pos + mult * 3]
+                i2 = src[pos + 1]
+                a2 = src[pos + mult * 3 + 1]
+                val = (i1 << 5) | (a1 << 4) | (i2 << 1) | a2
+                dst.append(val)
+                pos += 2
+            if width & 1:
+                pos -= 1
+    elif format == TEXFORMAT_I4:
+        for y in range(height):
+            for x in range(0, width, 2):
+                i1 = src[pos]
+                i2 = src[pos + 1]
+                val = (i1 << 4) | i2
+                dst.append(val)
+                pos += 2
+            if width & 1:
+                pos -= 1
+    return dst
+
+def convert_to_image(data, width, height, format, palette=None):
+    if Image is None:
+        raise ImportError("PIL/Pillow is not installed. Cannot convert to image.")
+
+    if format == TEXFORMAT_RGBA32:
+        img = Image.frombytes('RGBA', (width, height), bytes(data))
+    elif format == TEXFORMAT_RGB24:
+        img = Image.frombytes('RGBA', (width, height), bytes(data))
+    elif format == TEXFORMAT_RGBA16:
+        img = Image.new('RGBA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                idx = (y * width + x) * 2
+                val = (data[idx] << 8) | data[idx+1]
+                r = ((val >> 11) & 0x1f) * 255 // 31
+                g = ((val >> 6) & 0x1f) * 255 // 31
+                b = ((val >> 1) & 0x1f) * 255 // 31
+                a = 255 if (val & 1) else 0
+                pixels[x, y] = (r, g, b, a)
+    elif format == TEXFORMAT_IA16:
+        img = Image.new('LA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                idx = (y * width + x) * 2
+                val = (data[idx] << 8) | data[idx+1]
+                i = (val >> 8) & 0xff
+                a = val & 0xff
+                pixels[x, y] = (i, a)
+    elif format == TEXFORMAT_RGB15:
+        img = Image.new('RGB', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                idx = (y * width + x) * 2
+                val = (data[idx] << 8) | data[idx+1]
+                r = ((val >> 11) & 0x1f) * 255 // 31
+                g = ((val >> 6) & 0x1f) * 255 // 31
+                b = ((val >> 1) & 0x1f) * 255 // 31
+                pixels[x, y] = (r, g, b)
+    elif format == TEXFORMAT_IA8:
+        img = Image.new('LA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                val = data[y * width + x]
+                i = ((val >> 4) & 0xf) * 17
+                a = (val & 0xf) * 17
+                pixels[x, y] = (i, a)
+    elif format == TEXFORMAT_I8:
+        img = Image.frombytes('L', (width, height), bytes(data))
+    elif format == TEXFORMAT_IA4:
+        img = Image.new('LA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                byte_idx = (y * width + x) // 2
+                byte_val = data[byte_idx]
+                if x % 2 == 0:
+                    val = (byte_val >> 4) & 0xf
+                else:
+                    val = byte_val & 0xf
+                i = ((val >> 1) & 0x7) * 255 // 7
+                a = 255 if (val & 1) else 0
+                pixels[x, y] = (i, a)
+    elif format == TEXFORMAT_I4:
+        img = Image.new('L', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                byte_idx = (y * width + x) // 2
+                byte_val = data[byte_idx]
+                if x % 2 == 0:
+                    val = (byte_val >> 4) & 0xf
+                else:
+                    val = byte_val & 0xf
+                pixels[x, y] = val * 17
+    elif format in [TEXFORMAT_RGBA16_CI8, TEXFORMAT_IA16_CI8]:
+        img = Image.new('RGBA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                idx = data[y * width + x]
+                if idx < len(palette):
+                    col = palette[idx]
+                    if format == TEXFORMAT_RGBA16_CI8:
+                        r = ((col >> 11) & 0x1f) * 255 // 31
+                        g = ((col >> 6) & 0x1f) * 255 // 31
+                        b = ((col >> 1) & 0x1f) * 255 // 31
+                        a = 255 if (col & 1) else 0
+                        pixels[x, y] = (r, g, b, a)
+                    else:
+                        i = (col >> 8) & 0xff
+                        a = col & 0xff
+                        pixels[x, y] = (i, i, i, a)
+    elif format in [TEXFORMAT_RGBA16_CI4, TEXFORMAT_IA16_CI4]:
+        img = Image.new('RGBA', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                byte_idx = (y * width + x) // 2
+                byte_val = data[byte_idx]
+                if x % 2 == 0:
+                    idx = (byte_val >> 4) & 0xf
+                else:
+                    idx = byte_val & 0xf
+                
+                if idx < len(palette):
+                    col = palette[idx]
+                    if format == TEXFORMAT_RGBA16_CI4:
+                        r = ((col >> 11) & 0x1f) * 255 // 31
+                        g = ((col >> 6) & 0x1f) * 255 // 31
+                        b = ((col >> 1) & 0x1f) * 255 // 31
+                        a = 255 if (col & 1) else 0
+                        pixels[x, y] = (r, g, b, a)
+                    else:
+                        i = (col >> 8) & 0xff
+                        a = col & 0xff
+                        pixels[x, y] = (i, i, i, a)
+    return img
+
+def cmd_tex2png(**kwargs):
+    args = kwargs.get('args', [])
+    if len(args) < 2:
+        print("Usage: pdt tex2png <input> <output>")
+        sys.exit(1)
+        
+    input_file = args[0]
+    output_file = args[1]
+
+    with open(input_file, "rb") as f:
+        data = f.read()
+
+    if not data:
+        print("Empty file")
+        return
+
+    byte0 = data[0]
+    is_zlib = (byte0 & 0x40) >> 6
+    
+    bs = BitStream(data)
+    bs.pos = 1
+    
+    if is_zlib:
+        format = bs.read_bits(8)
+        num_colours = bs.read_bits(8) + 1
+        palette = []
+        for _ in range(num_colours):
+            palette.append(bs.read_bits(16))
+            
+        width = bs.read_bits(8)
+        height = bs.read_bits(8)
+        
+        decompressed_data = rzip_inflate(bs)
+        img = convert_to_image(decompressed_data, width, height, format, palette)
+        img.save(output_file)
+        
+    else:
+        format = bs.read_bits(4)
+        width = bs.read_bits(8)
+        height = bs.read_bits(8)
+        comp_method = bs.read_bits(4)
+        
+        dst = bytearray()
+        
+        if comp_method in [TEXCOMPMETHOD_UNCOMPRESSED0, TEXCOMPMETHOD_UNCOMPRESSED1]:
+            dst = tex_read_uncompressed(bs, width, height, format)
+        elif comp_method == TEXCOMPMETHOD_HUFFMAN:
+            scratch = tex_inflate_huffman(bs, g_TexFormatNumChannels[format] * width * height, g_TexFormatChannelSizes[format])
+            if g_TexFormatHas1BitAlpha[format]:
+                for _ in range(width * height):
+                    scratch.append(bs.read_bits(1))
+            dst = tex_channels_to_pixels(scratch, width, height, format)
+        elif comp_method == TEXCOMPMETHOD_HUFFMANPERHCHANNEL:
+            scratch = []
+            for j in range(g_TexFormatNumChannels[format]):
+                scratch.extend(tex_inflate_huffman(bs, width * height, g_TexFormatChannelSizes[format]))
+            if g_TexFormatHas1BitAlpha[format]:
+                for _ in range(width * height):
+                    scratch.append(bs.read_bits(1))
+            dst = tex_channels_to_pixels(scratch, width, height, format)
+        elif comp_method == TEXCOMPMETHOD_RLE:
+            scratch = tex_inflate_rle(bs, g_TexFormatNumChannels[format] * width * height)
+            if g_TexFormatHas1BitAlpha[format]:
+                for _ in range(width * height):
+                    scratch.append(bs.read_bits(1))
+            dst = tex_channels_to_pixels(scratch, width, height, format)
+        elif comp_method == TEXCOMPMETHOD_LOOKUP:
+            lookup = tex_build_lookup(bs, g_TexFormatBitsPerPixel[format])
+            num_colours = len(lookup)
+            bits_per_colour = 0
+            temp = num_colours - 1
+            while temp > 0:
+                temp >>= 1
+                bits_per_colour += 1
+            
+            if format in [TEXFORMAT_IA4, TEXFORMAT_I4]:
+                dst = bytearray()
+                for y in range(height):
+                    for x in range(0, width, 2):
+                        idx1 = bs.read_bits(bits_per_colour)
+                        val1 = lookup[idx1]
+                        byte_val = (val1 << 4)
+                        if x + 1 < width:
+                            idx2 = bs.read_bits(bits_per_colour)
+                            val2 = lookup[idx2]
+                            byte_val |= val2
+                        dst.append(byte_val)
+            else:
+                dst = bytearray()
+                for y in range(height):
+                    for x in range(width):
+                        idx = bs.read_bits(bits_per_colour)
+                        val = lookup[idx]
+                        if format == TEXFORMAT_RGBA32:
+                            dst.extend(val.to_bytes(4, 'big'))
+                        elif format == TEXFORMAT_RGB24:
+                            dst.extend((val << 8 | 0xff).to_bytes(4, 'big'))
+                        elif format in [TEXFORMAT_RGBA16, TEXFORMAT_IA16]:
+                            dst.extend(val.to_bytes(2, 'big'))
+                        elif format == TEXFORMAT_RGB15:
+                            dst.extend(((val << 1) | 1).to_bytes(2, 'big'))
+                        elif format in [TEXFORMAT_IA8, TEXFORMAT_I8]:
+                            dst.append(val)
+        elif comp_method == TEXCOMPMETHOD_HUFFMANLOOKUP:
+            lookup = tex_build_lookup(bs, g_TexFormatBitsPerPixel[format])
+            num_colours = len(lookup)
+            scratch = tex_inflate_huffman(bs, width * height, num_colours)
+            dst = tex_inflate_lookup_from_buffer(scratch, width, height, lookup, num_colours, format)
+        elif comp_method == TEXCOMPMETHOD_RLELOOKUP:
+            lookup = tex_build_lookup(bs, g_TexFormatBitsPerPixel[format])
+            num_colours = len(lookup)
+            scratch = tex_inflate_rle(bs, width * height)
+            dst = tex_inflate_lookup_from_buffer(scratch, width, height, lookup, num_colours, format)
+        elif comp_method == TEXCOMPMETHOD_HUFFMANBLUR:
+            value = bs.read_bits(3)
+            scratch = tex_inflate_huffman(bs, g_TexFormatNumChannels[format] * width * height, g_TexFormatChannelSizes[format])
+            tex_blur(scratch, width, g_TexFormatNumChannels[format] * height, value, g_TexFormatChannelSizes[format])
+            if g_TexFormatHas1BitAlpha[format]:
+                for _ in range(width * height):
+                    scratch.append(bs.read_bits(1))
+            dst = tex_channels_to_pixels(scratch, width, height, format)
+        elif comp_method == TEXCOMPMETHOD_RLEBLUR:
+            value = bs.read_bits(3)
+            scratch = tex_inflate_rle(bs, g_TexFormatNumChannels[format] * width * height)
+            tex_blur(scratch, width, g_TexFormatNumChannels[format] * height, value, g_TexFormatChannelSizes[format])
+            if g_TexFormatHas1BitAlpha[format]:
+                for _ in range(width * height):
+                    scratch.append(bs.read_bits(1))
+            dst = tex_channels_to_pixels(scratch, width, height, format)
+
+        img = convert_to_image(dst, width, height, format)
+        img.save(output_file)
+
+# Text Manager Logic
+def read_uint32_be(data, offset):
+    return struct.unpack_from('>I', data, offset)[0]
+
+def write_uint32_be(val):
+    return struct.pack('>I', val)
+
+def decompress_rare(data):
+    if len(data) < 5:
+        raise ValueError("Data too short for Rare compression header")
+    
+    header = struct.unpack_from('>H', data, 0)[0]
+    if header not in [0x1172, 0x1173]:
+        return data, False # Not compressed
+    
+    try:
+        decompressed = zlib.decompress(data[5:], wbits=-15)
+        return decompressed, True
+    except zlib.error:
+        return data, False
+
+def compress_rare(data):
+    compressed_data = zlib.compress(data, level=9, wbits=-15)
+    size = len(data)
+    header = b'\x11\x73' + struct.pack('>I', size)[1:] # 3 bytes size
+    return header + compressed_data
+
+def text_extract(input_path, output_path):
+    with open(input_path, 'rb') as f:
+        raw_data = f.read()
+    
+    data, was_compressed = decompress_rare(raw_data)
+    
+    if len(data) < 4:
+        print("File too small")
+        return
+
+    first_offset = read_uint32_be(data, 0)
+    
+    if first_offset > len(data) or first_offset < 4:
+        print(f"Invalid first offset: {first_offset}")
+        return
+
+    offsets = []
+    pos = 0
+    while pos < first_offset:
+        offset = read_uint32_be(data, pos)
+        offsets.append(offset)
+        pos += 4
+        
+    strings = []
+    for i, offset in enumerate(offsets):
+        if offset >= len(data):
+            strings.append("")
+            continue
+            
+        end = data.find(b'\x00', offset)
+        if end == -1:
+            end = len(data)
+            
+        s_bytes = data[offset:end]
+        try:
+            s = s_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            s = s_bytes.decode('latin-1')
+            
+        strings.append(s)
+        
+    output_data = {
+        "compressed": was_compressed,
+        "strings": strings
+    }
+    
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(output_data, f, indent=2, ensure_ascii=False)
+    
+    print(f"Extracted {len(strings)} strings to {output_path}")
+
+def text_build(input_path, output_path):
+    with open(input_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+        
+    strings = data["strings"]
+    should_compress = data.get("compressed", True)
+    
+    offset_table_size = len(strings) * 4
+    current_offset = offset_table_size
+    
+    offsets = []
+    string_data = bytearray()
+    
+    for s in strings:
+        padding = (4 - (current_offset % 4)) % 4
+        if padding > 0:
+            string_data.extend(b'\x00' * padding)
+            current_offset += padding
+            
+        offsets.append(current_offset)
+        
+        try:
+            enc_s = s.encode('latin-1')
+        except UnicodeEncodeError:
+            print(f"Warning: String '{s}' contains non-latin-1 characters. Encoding as utf-8.")
+            enc_s = s.encode('utf-8')
+            
+        string_data.extend(enc_s)
+        string_data.extend(b'\x00')
+        current_offset += len(enc_s) + 1
+        
+    padding = (4 - (current_offset % 4)) % 4
+    if padding > 0:
+        string_data.extend(b'\x00' * padding)
+        current_offset += padding
+
+    final_data = bytearray()
+    for off in offsets:
+        final_data.extend(write_uint32_be(off))
+        
+    final_data.extend(string_data)
+    
+    if should_compress:
+        final_data = compress_rare(final_data)
+        
+    with open(output_path, 'wb') as f:
+        f.write(final_data)
+        
+    print(f"Built {output_path} ({len(final_data)} bytes)")
+
+def cmd_text_manager(**kwargs):
+    args = kwargs.get('args', [])
+    if len(args) < 3:
+        print("Usage: pdt text <extract|build> <input> <output>")
+        sys.exit(1)
+        
+    subcmd = args[0]
+    input_file = args[1]
+    output_file = args[2]
+    
+    if subcmd == "extract":
+        text_extract(input_file, output_file)
+    elif subcmd == "build":
+        text_build(input_file, output_file)
+    else:
+        print(f"Unknown subcommand: {subcmd}")
+        sys.exit(1)
+
 def write_binary_dat(files_list, output_path):
     print(f"Writing binary to {output_path}...")
     with open(output_path, 'wb') as f:
@@ -850,6 +1629,8 @@ commands = {
     'gendat': cmd_gendat,
     'genjson': cmd_genjson,
     'merge-filetables': cmd_merge_filetables,
+    'tex2png': cmd_tex2png,
+    'text': cmd_text_manager,
 }
 
 if __name__ == "__main__":
