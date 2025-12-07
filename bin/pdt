@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path
 import getopt
 import argparse
+import struct
+import re
 logging.basicConfig(
     level=logging.DEBUG,
     handlers=[logging.StreamHandler(sys.stderr)]
@@ -525,9 +527,129 @@ def cmd_build_port(**kwargs):
   ]
   subprocess.check_call(buildcmd, cwd=Path(kwargs['root']).expanduser().resolve())
 
+def cmd_gendat(**kwargs):
+    args = kwargs.get('args', [])
+    if len(args) < 2:
+        print("Usage: pdt gendat <input.json> <output.dat>")
+        sys.exit(1)
+        
+    input_path = args[0]
+    output_path = args[1]
+    
+    if not os.path.exists(input_path):
+        print(f"Error: {input_path} not found.")
+        sys.exit(1)
+        
+    print(f"Reading {input_path}...")
+    with open(input_path, 'r') as f:
+        data = json.load(f)
+        
+    # Handle both formats: list of dicts or dict with "files" key
+    if isinstance(data, dict) and "files" in data:
+        files_list = data["files"]
+    elif isinstance(data, list):
+        files_list = data
+    else:
+        print("Error: Invalid JSON format. Expected list or dict with 'files' key.")
+        sys.exit(1)
+        
+    print(f"Writing binary to {output_path}...")
+    with open(output_path, 'wb') as f:
+        # Header
+        f.write(b'PDFT')
+        f.write(struct.pack('>I', 1)) # Version 1
+        f.write(struct.pack('>I', len(files_list)))
+        
+        for entry in files_list:
+            file_id = entry["id"]
+            name = entry["name"].encode('utf-8')
+            path = entry["path"].encode('utf-8')
+            
+            # Flags: 2 means "has path"
+            flags = 2 
+            offset = 0
+            size = 0
+            
+            f.write(struct.pack('>I', file_id))
+            f.write(struct.pack('>I', flags))
+            f.write(struct.pack('>I', offset))
+            f.write(struct.pack('>I', size))
+            
+            f.write(struct.pack('>H', len(name)))
+            f.write(name)
+            
+            f.write(struct.pack('>H', len(path)))
+            f.write(path)
+    print("Done.")
+
+def cmd_genjson(**kwargs):
+    args = kwargs.get('args', [])
+    if len(args) < 1:
+        print("Usage: pdt genjson <output.json>")
+        sys.exit(1)
+        
+    output_path = args[0]
+    
+    # Run pd rom files --simple
+    # We use sys.argv[0] to call the same pdt script
+    try:
+        cmd = [sys.argv[0], 'rom', 'files', '--simple']
+        print(f"Running: {' '.join(cmd)}")
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        output = result.stdout
+    except subprocess.CalledProcessError as e:
+        print(f"Error running pd rom files: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    files = []
+    start_parsing = False
+    
+    # Regex to parse lines like: "  1   bgdata       512B bgdata/bg_sev.seg"
+    line_regex = re.compile(r'^\s+(\d+)\s+(\w+)\s+([\d\.]+[BKM])\s+(.+)$')
+
+    for line in output.splitlines():
+        if "FILES (" in line and "total):" in line:
+            start_parsing = True
+            continue
+        
+        if not start_parsing:
+            continue
+            
+        if not line.strip():
+            continue
+
+        match = line_regex.match(line)
+        if match:
+            file_id = int(match.group(1))
+            file_type = match.group(2)
+            # file_size = match.group(3) # Unused
+            file_path = match.group(4).strip()
+            
+            # Extract filename from path
+            file_name = file_path.split('/')[-1]
+            
+            # Skip ID 0 if it's "unknown" or special
+            if file_id == 0 and file_type == "unknown":
+                continue
+
+            files.append({
+                "id": file_id,
+                "name": file_name,
+                "path": file_path
+            })
+
+    output_data = {"files": files}
+    
+    with open(output_path, 'w') as f:
+        json.dump(output_data, f, indent=4)
+    
+    print(f"Generated {output_path} with {len(files)} entries.")
+
 commands = {
   'build-port' : cmd_build_port,
   'rom': cmd_rom,
+  'gendat': cmd_gendat,
+  'genjson': cmd_genjson,
 }
 
 if __name__ == "__main__":
