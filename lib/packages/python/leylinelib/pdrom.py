@@ -52,6 +52,7 @@ import rom_explorer
 import os
 import struct
 import zlib
+import json
 
 
 class PDROMToolkit:
@@ -256,6 +257,51 @@ class PDROMToolkit:
         return matching_files
 
 
+def cmd_filetable(args) -> int:
+    """Build file table binary from JSON"""
+    if not args.input or not args.output:
+        print("Error: Input and output files are required for build")
+        return 1
+
+    try:
+        with open(args.input, 'r') as f:
+            data = json.load(f)
+
+        with open(args.output, 'wb') as f:
+            f.write(b'PDFT')
+            f.write(struct.pack('>I', 1))
+            f.write(struct.pack('>I', len(data)))
+
+            for entry in data:
+                file_id = entry.get('id', 0)
+                offset = entry.get('offset', 0)
+                size = entry.get('size', 0)
+                name = entry.get('name', "")
+                path = entry.get('path', "")
+                
+                flags = 0
+                if 'offset' in entry:
+                    flags |= 1
+                if 'path' in entry:
+                    flags |= 2
+
+                f.write(struct.pack('>IIII', file_id, flags, offset, size))
+                
+                name_bytes = name.encode('utf-8') + b'\0'
+                f.write(struct.pack('>H', len(name_bytes)))
+                f.write(name_bytes)
+
+                path_bytes = path.encode('utf-8') + b'\0'
+                f.write(struct.pack('>H', len(path_bytes)))
+                f.write(path_bytes)
+        
+        print(f"✓ Built {args.output} from {args.input}")
+        return 0
+    except Exception as e:
+        print(f"Error building file table: {e}")
+        return 1
+
+
 def create_parser() -> argparse.ArgumentParser:
     """Create command line argument parser"""
     parser = argparse.ArgumentParser(
@@ -324,6 +370,12 @@ Examples:
     # Count command
     count_parser = subparsers.add_parser('count', help='Show file count statistics')
     
+    # Filetable command
+    filetable_parser = subparsers.add_parser('filetable', help='Manage external file table')
+    filetable_parser.add_argument('action', choices=['build'], help='Action to perform')
+    filetable_parser.add_argument('-i', '--input', help='Input JSON file')
+    filetable_parser.add_argument('-o', '--output', help='Output binary file')
+
     return parser
 
 
@@ -438,6 +490,10 @@ def main():
             for category, count in sorted(counts['by_category'].items()):
                 print(f"  {category}: {count}")
                 
+        elif args.command == 'filetable':
+            if args.action == 'build':
+                return cmd_filetable(args)
+
     except KeyboardInterrupt:
         print("\nInterrupted by user")
         return 1

@@ -483,10 +483,20 @@ def cmd_rom(**kwargs):
 
 
 def cmd_build_port(**kwargs):
+  # Check for flags in args (if passed after command)
+  args = kwargs.get('args', [])
+  if '--clean' in args:
+      kwargs['clean'] = True
+  if '--i386' in args:
+      kwargs['i386'] = True
+  if '--debug' in args:
+      kwargs['debug'] = True
+
   # recreate cmake unix makefiles
   # rm -rf build
   # cmake -Bbuild . -G"Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug
   if kwargs.get("clean"):
+    print("Cleaning build directory...")
     cleancmd = ['rm', '-rf', 'build']
     subprocess.check_call(cleancmd, cwd=Path(kwargs['root']).expanduser().resolve())
     makefilescmd = [
@@ -514,7 +524,6 @@ def cmd_build_port(**kwargs):
     f'-j{kwargs["jobs"]}',
   ]
   subprocess.check_call(buildcmd, cwd=Path(kwargs['root']).expanduser().resolve())
-  print("cmd_build_port:", kwargs)
 
 commands = {
   'build-port' : cmd_build_port,
