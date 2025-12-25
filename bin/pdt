@@ -475,7 +475,7 @@ def pd_cli(
       ],
       stderr=subprocess.DEVNULL,
       stdout=subprocess.DEVNULL)
-      return r
+    return r
 
 
 def cmd_rom(**kwargs):
