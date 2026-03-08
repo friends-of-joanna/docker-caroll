@@ -29,7 +29,7 @@ parser.add_argument(
     'command',
     type=str,
     default='bash',
-    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, tex2png, text, psake, bash'
+    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, tex2png, png2tex, tex-scan, text, psake, bash'
 )
 
 parser.add_argument('args', nargs=argparse.REMAINDER, help="Arguments for the command")
@@ -479,6 +479,14 @@ def pd_cli(
 
 
 def cmd_rom(**kwargs):
+    # Intercept tex-scan subcommand before delegating to leylinelib
+    args = kwargs.get('args', [])
+    if args and args[0] == 'tex-scan':
+        kwargs_sub = dict(kwargs)
+        kwargs_sub['args'] = args[1:]
+        cmd_rom_tex_scan(**kwargs_sub)
+        return
+
     # Add lib/packages/python to sys.path
     # bin/pd is in bin/, so parents[1] is root
     root_path = Path(__file__).parents[1]
@@ -1067,50 +1075,38 @@ def convert_to_image(data, width, height, format, palette=None):
                         pixels[x, y] = (i, i, i, a)
     return img
 
-def cmd_tex2png(**kwargs):
-    args = kwargs.get('args', [])
-    if len(args) < 2:
-        print("Usage: pdt tex2png <input> <output>")
-        sys.exit(1)
-        
-    input_file = args[0]
-    output_file = args[1]
-
-    with open(input_file, "rb") as f:
-        data = f.read()
-
+def tex_decode(data):
+    """Decode a PD texture binary blob to a PIL Image."""
+    if Image is None:
+        raise ImportError("PIL/Pillow is not installed.")
     if not data:
-        print("Empty file")
-        return
+        raise ValueError("Empty texture data")
 
     byte0 = data[0]
     is_zlib = (byte0 & 0x40) >> 6
-    
+
     bs = BitStream(data)
     bs.pos = 1
-    
+
     if is_zlib:
         format = bs.read_bits(8)
         num_colours = bs.read_bits(8) + 1
         palette = []
         for _ in range(num_colours):
             palette.append(bs.read_bits(16))
-            
         width = bs.read_bits(8)
         height = bs.read_bits(8)
-        
         decompressed_data = rzip_inflate(bs)
-        img = convert_to_image(decompressed_data, width, height, format, palette)
-        img.save(output_file)
-        
+        return convert_to_image(decompressed_data, width, height, format, palette)
+
     else:
         format = bs.read_bits(4)
         width = bs.read_bits(8)
         height = bs.read_bits(8)
         comp_method = bs.read_bits(4)
-        
+
         dst = bytearray()
-        
+
         if comp_method in [TEXCOMPMETHOD_UNCOMPRESSED0, TEXCOMPMETHOD_UNCOMPRESSED1]:
             dst = tex_read_uncompressed(bs, width, height, format)
         elif comp_method == TEXCOMPMETHOD_HUFFMAN:
@@ -1141,7 +1137,7 @@ def cmd_tex2png(**kwargs):
             while temp > 0:
                 temp >>= 1
                 bits_per_colour += 1
-            
+
             if format in [TEXFORMAT_IA4, TEXFORMAT_I4]:
                 dst = bytearray()
                 for y in range(height):
@@ -1197,8 +1193,407 @@ def cmd_tex2png(**kwargs):
                     scratch.append(bs.read_bits(1))
             dst = tex_channels_to_pixels(scratch, width, height, format)
 
-        img = convert_to_image(dst, width, height, format)
-        img.save(output_file)
+        return convert_to_image(dst, width, height, format)
+
+def cmd_tex2png(**kwargs):
+    args = kwargs.get('args', [])
+    if len(args) < 2:
+        print("Usage: pdt tex2png <input> <output>")
+        sys.exit(1)
+
+    input_file = args[0]
+    output_file = args[1]
+
+    with open(input_file, "rb") as f:
+        data = f.read()
+
+    if not data:
+        print("Empty file")
+        return
+
+    img = tex_decode(data)
+    img.save(output_file)
+
+# ============================================================
+# Texture encoding: PNG → binary .bin
+# ============================================================
+
+import collections as _collections
+
+_FORMAT_NAMES = {
+    'rgba32':   TEXFORMAT_RGBA32,
+    'rgba16':   TEXFORMAT_RGBA16,
+    'rgb24':    TEXFORMAT_RGB24,
+    'ia16':     TEXFORMAT_IA16,
+    'ia8':      TEXFORMAT_IA8,
+    'ia4':      TEXFORMAT_IA4,
+    'i8':       TEXFORMAT_I8,
+    'i4':       TEXFORMAT_I4,
+    'ci8':      TEXFORMAT_RGBA16_CI8,
+    'rgba_ci8': TEXFORMAT_RGBA16_CI8,
+    'ci4':      TEXFORMAT_RGBA16_CI4,
+    'rgba_ci4': TEXFORMAT_RGBA16_CI4,
+    'ia_ci8':   TEXFORMAT_IA16_CI8,
+    'ia_ci4':   TEXFORMAT_IA16_CI4,
+}
+
+def _auto_detect_format(img):
+    mode = img.mode
+    if mode in ('RGBA', 'RGB', 'RGBa'):
+        return TEXFORMAT_RGBA16
+    elif mode in ('LA', 'La'):
+        return TEXFORMAT_IA8
+    elif mode == 'L':
+        return TEXFORMAT_I8
+    elif mode == 'P':
+        n = len(set(img.getdata()))
+        return TEXFORMAT_RGBA16_CI4 if n <= 16 else TEXFORMAT_RGBA16_CI8
+    else:
+        return TEXFORMAT_RGBA16
+
+def _px_to_rgba16(r, g, b, a):
+    r5 = r * 31 // 255
+    g5 = g * 31 // 255
+    b5 = b * 31 // 255
+    a1 = 1 if a > 127 else 0
+    return (r5 << 11) | (g5 << 6) | (b5 << 1) | a1
+
+def _encode_non_ci(img, fmt):
+    """Return raw pixel bytes for non-CI (non-zlib) texture formats."""
+    w, h = img.size
+    dst = bytearray()
+    if fmt == TEXFORMAT_RGBA32:
+        src = img.convert('RGBA').tobytes()
+        dst.extend(src)
+    elif fmt == TEXFORMAT_RGBA16:
+        pix = img.convert('RGBA').load()
+        for y in range(h):
+            for x in range(w):
+                r, g, b, a = pix[x, y]
+                dst.extend(_px_to_rgba16(r, g, b, a).to_bytes(2, 'big'))
+    elif fmt == TEXFORMAT_RGB24:
+        pix = img.convert('RGB').load()
+        for y in range(h):
+            for x in range(w):
+                r, g, b = pix[x, y]
+                dst.extend([r, g, b])
+    elif fmt == TEXFORMAT_IA16:
+        pix = img.convert('LA').load()
+        for y in range(h):
+            for x in range(w):
+                i, a = pix[x, y]
+                dst.extend([i, a])
+    elif fmt == TEXFORMAT_IA8:
+        pix = img.convert('LA').load()
+        for y in range(h):
+            for x in range(w):
+                i_val, a_val = pix[x, y]
+                i4 = min(15, round(i_val * 15 / 255))
+                a4 = min(15, round(a_val * 15 / 255))
+                dst.append((i4 << 4) | a4)
+    elif fmt == TEXFORMAT_IA4:
+        pix = img.convert('LA').load()
+        for y in range(h):
+            for x in range(0, w, 2):
+                i1, a1 = pix[x, y]
+                i1_3 = min(7, round(i1 * 7 / 255))
+                a1_1 = 1 if a1 > 127 else 0
+                v1 = (i1_3 << 1) | a1_1
+                if x + 1 < w:
+                    i2, a2 = pix[x + 1, y]
+                    i2_3 = min(7, round(i2 * 7 / 255))
+                    a2_1 = 1 if a2 > 127 else 0
+                    v2 = (i2_3 << 1) | a2_1
+                else:
+                    v2 = 0
+                dst.append((v1 << 4) | v2)
+    elif fmt == TEXFORMAT_I8:
+        dst.extend(img.convert('L').tobytes())
+    elif fmt == TEXFORMAT_I4:
+        pix = img.convert('L').load()
+        for y in range(h):
+            for x in range(0, w, 2):
+                v1 = min(15, pix[x, y] * 15 // 255)
+                v2 = min(15, pix[x + 1, y] * 15 // 255) if x + 1 < w else 0
+                dst.append((v1 << 4) | v2)
+    else:
+        raise ValueError(f"Unsupported non-CI format: {fmt}")
+    return bytes(dst)
+
+def _encode_ci(img, fmt, lod_count=1):
+    """Return encoded bytes for CI (zlib-compressed paletted) texture formats."""
+    w, h = img.size
+    is_ia = fmt in (TEXFORMAT_IA16_CI8, TEXFORMAT_IA16_CI4)
+    is_ci4 = fmt in (TEXFORMAT_RGBA16_CI4, TEXFORMAT_IA16_CI4)
+    max_colors = 16 if is_ci4 else 256
+
+    if is_ia:
+        # Build IA16 palette: find unique (I, A) pairs
+        pix = img.convert('LA').load()
+        seen, order = {}, []
+        for y in range(h):
+            for x in range(w):
+                key = pix[x, y]
+                if key not in seen:
+                    seen[key] = len(order)
+                    order.append(key)
+        if len(order) > max_colors:
+            # Truncate and remap to nearest
+            order = order[:max_colors]
+            seen_lim = {k: i for i, k in enumerate(order)}
+            def _closest_ia(i_val, a_val):
+                best, bd = 0, float('inf')
+                for j, (pi, pa) in enumerate(order):
+                    d = (pi - i_val) ** 2 + (pa - a_val) ** 2
+                    if d < bd:
+                        bd, best = d, j
+                return best
+            indices_flat = [seen_lim.get((pix[x, y][0], pix[x, y][1]),
+                            _closest_ia(*pix[x, y])) for y in range(h) for x in range(w)]
+        else:
+            indices_flat = [seen[pix[x, y]] for y in range(h) for x in range(w)]
+        palette_u16 = [(i_val << 8) | a_val for (i_val, a_val) in order]
+    else:
+        # Build RGBA16 palette via quantisation of RGB; preserve alpha per palette entry
+        img_rgba = img.convert('RGBA')
+        r_ch, g_ch, b_ch, a_ch = img_rgba.split()
+        img_rgb = Image.merge('RGB', (r_ch, g_ch, b_ch))
+        img_p = img_rgb.quantize(colors=max_colors, dither=0)
+        pal_flat = img_p.getpalette()
+        indices_flat = list(img_p.getdata())
+        alpha_flat = list(a_ch.getdata())
+        n_colors = min(max_colors, max(indices_flat) + 1)
+        pal_alphas = _collections.defaultdict(list)
+        for idx, alpha in zip(indices_flat, alpha_flat):
+            pal_alphas[idx].append(alpha)
+        palette_u16 = []
+        for c in range(n_colors):
+            r = pal_flat[c * 3]; g = pal_flat[c * 3 + 1]; b = pal_flat[c * 3 + 2]
+            alphas = pal_alphas.get(c, [255])
+            a = max(set(alphas), key=alphas.count)
+            palette_u16.append(_px_to_rgba16(r, g, b, a))
+
+    num_colors = len(palette_u16)
+
+    # Build index byte array
+    if is_ci4:
+        idx_bytes = bytearray()
+        for y in range(h):
+            for x in range(0, w, 2):
+                hi = indices_flat[y * w + x] & 0xf
+                lo = (indices_flat[y * w + x + 1] & 0xf) if x + 1 < w else 0
+                idx_bytes.append((hi << 4) | lo)
+    else:
+        idx_bytes = bytearray(min(255, v) for v in indices_flat)
+
+    # Compress with rzip (raw deflate, 0x1172 header)
+    cobj = zlib.compressobj(level=9, wbits=-15)
+    compressed = cobj.compress(bytes(idx_bytes)) + cobj.flush()
+    rzip_data = b'\x11\x72' + compressed
+
+    out = bytearray()
+    out.append(0x40 | (lod_count & 0x3f))   # byte0: zlib flag | lod_count
+    out.append(fmt & 0xff)                    # byte1: format
+    out.append((num_colors - 1) & 0xff)      # byte2: num_colors - 1
+    for val in palette_u16:
+        out.extend(val.to_bytes(2, 'big'))    # palette
+    out.append(w & 0xff)                      # lod0 width
+    out.append(h & 0xff)                      # lod0 height
+    out.extend(rzip_data)
+    return bytes(out)
+
+def tex_encode(img, fmt, lod_count=1):
+    """Encode a PIL Image to a PD texture binary blob (.bin)."""
+    w, h = img.size
+    if w > 255 or h > 255:
+        raise ValueError(f"Image too large for PD texture: {w}x{h} (max 255x255)")
+    if fmt in (TEXFORMAT_RGBA16_CI8, TEXFORMAT_RGBA16_CI4,
+               TEXFORMAT_IA16_CI8, TEXFORMAT_IA16_CI4):
+        return _encode_ci(img, fmt, lod_count)
+    else:
+        pixel_data = _encode_non_ci(img, fmt)
+        # Pack 4-bit format | 8-bit width | 8-bit height | 4-bit comp_method into 3 bytes
+        val24 = (fmt << 20) | (w << 12) | (h << 4) | TEXCOMPMETHOD_UNCOMPRESSED0
+        return bytes([lod_count & 0x3f,
+                      (val24 >> 16) & 0xff,
+                      (val24 >> 8) & 0xff,
+                      val24 & 0xff]) + pixel_data
+
+def cmd_png2tex(**kwargs):
+    if Image is None:
+        print("Error: PIL/Pillow is not installed.")
+        sys.exit(1)
+
+    raw_args = kwargs.get('args', [])
+
+    # Simple arg parse: [--format|-f FMT] input output
+    fmt_name = None
+    positional = []
+    i = 0
+    while i < len(raw_args):
+        if raw_args[i] in ('--format', '-f') and i + 1 < len(raw_args):
+            fmt_name = raw_args[i + 1].lower()
+            i += 2
+        else:
+            positional.append(raw_args[i])
+            i += 1
+
+    if len(positional) < 2:
+        print("Usage: pdt png2tex <input.png> <output.bin> [--format FORMAT]")
+        print("Formats:", ', '.join(_FORMAT_NAMES.keys()))
+        sys.exit(1)
+
+    input_file, output_file = positional[0], positional[1]
+
+    img = Image.open(input_file)
+
+    if fmt_name:
+        if fmt_name not in _FORMAT_NAMES:
+            print(f"Unknown format: {fmt_name!r}. Valid: {', '.join(_FORMAT_NAMES)}")
+            sys.exit(1)
+        fmt = _FORMAT_NAMES[fmt_name]
+    else:
+        fmt = _auto_detect_format(img)
+        fmt_name = next(k for k, v in _FORMAT_NAMES.items() if v == fmt)
+        print(f"Auto-detected format: {fmt_name}")
+
+    data = tex_encode(img, fmt)
+
+    with open(output_file, 'wb') as f:
+        f.write(data)
+
+    w, h = img.size
+    print(f"Encoded {input_file} ({w}x{h}, {fmt_name}) → {output_file} ({len(data)} bytes)")
+
+
+# ============================================================
+# ROM texture extraction: ROM → PNGs
+# ============================================================
+
+def _extract_textures_from_rom(rom_path):
+    """
+    Extract all non-empty texture blobs from a Perfect Dark ROM.
+    Returns list of (hex_id_str, bytes).
+    """
+    # [ntsc-beta, ntsc-1.0, ntsc-final, pal-beta, pal-final, jpn-final]
+    _ROM_VARIANTS    = ['ntsc-beta', 'ntsc-1.0', 'ntsc-final', 'pal-beta', 'pal-final', 'jpn-final']
+    _TEXDATA_OFFSETS = [0x1d12fe0, 0x1d65f40, 0x1d65f40, 0x1d5bb50, 0x1d5ca20, 0x1d61f90]
+    _COPY_OFFSETS    = [0x1fabac0, 0x1ffea20, 0x1ffea20, 0x1ff4630, 0x1ff5500, 0x1ffd6b0]
+
+    import struct
+
+    with open(rom_path, 'rb') as f:
+        rom = f.read()
+
+    fname = Path(rom_path).name.lower()
+    idx = 2  # default ntsc-final
+    for i, v in enumerate(_ROM_VARIANTS):
+        if v in fname:
+            idx = i
+            break
+
+    print(f"ROM variant: {_ROM_VARIANTS[idx]}")
+    texdata_start = _TEXDATA_OFFSETS[idx]
+    copyright_start = _COPY_OFFSETS[idx]
+
+    # Locate textureslist by scanning backwards from copyright
+    # struct texture is 8 bytes; first entry has dataoffset == 0
+    EXPECTED = 3503   # ntsc-final has 3503 textures + 1 sentinel
+    tlist_start = None
+    for count in (EXPECTED, 3500, 3400, 3600, 3200):
+        candidate = copyright_start - (count + 1) * 8
+        if candidate < 0:
+            continue
+        word = struct.unpack_from('>I', rom, candidate)[0]
+        if (word & 0xffffff) == 0:
+            # Verify next few offsets are monotonically increasing
+            ok = True
+            prev = 0
+            for c in range(1, min(20, count + 1)):
+                w2 = struct.unpack_from('>I', rom, candidate + c * 8)[0]
+                off = w2 & 0xffffff
+                if off < prev:
+                    ok = False
+                    break
+                prev = off
+            if ok:
+                tlist_start = candidate
+                EXPECTED = count
+                break
+
+    if tlist_start is None:
+        print("Error: could not locate textureslist in ROM")
+        return []
+
+    print(f"Textures list: {EXPECTED} entries at ROM offset 0x{tlist_start:x}")
+    print(f"Textures data: ROM offset 0x{texdata_start:x}")
+
+    results = []
+    for i in range(EXPECTED):
+        w0 = struct.unpack_from('>I', rom, tlist_start + i * 8)[0]
+        w1 = struct.unpack_from('>I', rom, tlist_start + (i + 1) * 8)[0]
+        this_off = w0 & 0xffffff
+        next_off = w1 & 0xffffff
+        if this_off == next_off:
+            continue  # empty slot
+        blob = rom[texdata_start + this_off:texdata_start + next_off]
+        results.append((f'{i:04x}', blob))
+
+    print(f"Found {len(results)} non-empty textures")
+    return results
+
+def cmd_rom_tex_scan(**kwargs):
+    if Image is None:
+        print("Error: PIL/Pillow is not installed.")
+        sys.exit(1)
+
+    raw_args = kwargs.get('args', [])
+
+    # Parse: input [-o output_dir]
+    output_dir = 'textures_out'
+    positional = []
+    i = 0
+    while i < len(raw_args):
+        if raw_args[i] in ('-o', '--output') and i + 1 < len(raw_args):
+            output_dir = raw_args[i + 1]
+            i += 2
+        else:
+            positional.append(raw_args[i])
+            i += 1
+
+    if not positional:
+        print("Usage: pdt tex-scan <rom.z64 | textures_dir> [-o output_dir]")
+        sys.exit(1)
+
+    input_path = Path(positional[0])
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    if input_path.is_dir():
+        textures = [(f.stem, f.read_bytes()) for f in sorted(input_path.glob('*.bin'))]
+        print(f"Scanning {len(textures)} .bin files in {input_path}")
+    elif input_path.is_file():
+        textures = _extract_textures_from_rom(str(input_path))
+    else:
+        print(f"Error: {input_path} is not a file or directory")
+        sys.exit(1)
+
+    ok = fail = 0
+    fail_ids = []
+    for (name, data) in textures:
+        try:
+            img = tex_decode(data)
+            img.save(str(out_path / f'{name}.png'))
+            ok += 1
+        except Exception:
+            fail += 1
+            fail_ids.append(name)
+
+    print(f"Converted {ok} textures → {out_path}/")
+    if fail:
+        shown = ', '.join(fail_ids[:20])
+        ellipsis_str = '...' if len(fail_ids) > 20 else ''
+        print(f"  {fail} failed: {shown}{ellipsis_str}")
 
 # Text Manager Logic
 def read_uint32_be(data, offset):
@@ -1670,6 +2065,8 @@ commands = {
     'genjson': cmd_genjson,
     'merge-filetables': cmd_merge_filetables,
     'tex2png': cmd_tex2png,
+    'png2tex': cmd_png2tex,
+    'tex-scan': cmd_rom_tex_scan,
     'text': cmd_text_manager,
 }
 
