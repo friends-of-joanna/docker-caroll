@@ -55,24 +55,60 @@ class PDROMDriver:
         
         with open(self.rom_path, 'rb') as f:
             self.rom_data = f.read()
-        
-        # Detect ROM variant from filename
+
+        # Detect ROM variant from filename first (cheap, exact when ROM
+        # is named conventionally).
         filename = self.rom_path.name.lower()
         for variant in self.ROM_VARIANTS:
             if variant in filename:
                 self.rom_variant = variant
                 break
-        
+
+        # Filename detection misses for modded / rebranded ROMs (e.g.
+        # `gex.z64`). Fall back to content-based detection by trying
+        # each variant's data segment offset and picking the one whose
+        # 0x1173 segment decompresses cleanly.
         if not self.rom_variant:
-            # Default to ntsc-final
-            self.rom_variant = 'ntsc-final'
-            print(f"Warning: Could not detect ROM variant from filename, assuming {self.rom_variant}")
-        
-        print(f"ROM variant detected: {self.rom_variant}")
-        
+            self.rom_variant = self._detect_variant_by_content()
+            if self.rom_variant:
+                print(f"ROM variant detected by content: {self.rom_variant}")
+            else:
+                self.rom_variant = 'ntsc-final'
+                print(f"Warning: Could not detect ROM variant; assuming {self.rom_variant}")
+        else:
+            print(f"ROM variant detected: {self.rom_variant}")
+
         # Decompress the data segment
         data_offset = self._get_segment_offset('data')
         self.decompressed_data = self._decompress_segment(self.rom_data[data_offset:])
+
+    def _detect_variant_by_content(self):
+        """Probe each variant's data offset for a valid 0x1173 segment.
+
+        Returns the variant name whose canonical data offset starts
+        with the PD compression magic AND decompresses without error,
+        or None if no variant fits.
+        """
+        candidates = []
+        for variant in self.ROM_VARIANTS:
+            idx = self.ROM_VARIANTS.index(variant)
+            off = self.SEGMENT_OFFSETS['data'][idx]
+            if off + 5 > len(self.rom_data):
+                continue
+            if self.rom_data[off:off + 2] != b'\x11\x73':
+                continue
+            try:
+                decomp = zlib.decompress(self.rom_data[off + 5:], wbits=-15)
+            except zlib.error:
+                continue
+            candidates.append((variant, len(decomp)))
+        if not candidates:
+            return None
+        # Prefer the largest decompressed segment (modded ROMs tend to
+        # match multiple offsets coincidentally; the real one almost
+        # always yields the most data).
+        candidates.sort(key=lambda c: c[1], reverse=True)
+        return candidates[0][0]
     
     def _get_segment_offset(self, segment_name):
         """Get segment offset for current ROM variant"""
@@ -177,13 +213,21 @@ class PDROMDriver:
             
             content = self.rom_data[offset:end_offset]
             name = names[index]
-            
-            # Handle compression (same logic as original)
+
+            # Handle compression. A modded ROM may contain a single
+            # malformed 0x1173 blob (observed: GE-X `Ump_setupearZ`).
+            # Skip-on-error so one bad file doesn't abort the whole
+            # extraction.
             unzipped = None
             if len(content) >= 2 and content[0:2] == b'\x11\x73':
-                unzipped, unused = self._decompress_with_unused(content)
-                if len(unused) > 0:
-                    content = content[:-len(unused)]
+                try:
+                    unzipped, unused = self._decompress_with_unused(content)
+                    if len(unused) > 0:
+                        content = content[:-len(unused)]
+                except zlib.error as e:
+                    print(f"Warning: failed to decompress {name!r} "
+                          f"at 0x{offset:x}: {e}; keeping raw bytes")
+                    unzipped = None
             
             # Determine unzipped name
             unzipped_name = name[:-1] if name.endswith('Z') else name

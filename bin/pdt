@@ -29,7 +29,7 @@ parser.add_argument(
     'command',
     type=str,
     default='bash',
-    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, tex2png, png2tex, tex-scan, text, psake, bash'
+    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, build-mod-filetable, tex2png, png2tex, tex-scan, text, psake, bash'
 )
 
 parser.add_argument('args', nargs=argparse.REMAINDER, help="Arguments for the command")
@@ -82,6 +82,9 @@ parser.add_argument(
 )
 
 argparseargs = parser.parse_args()
+
+# Save original cwd before PD chdir (used by commands that take workspace paths)
+_original_cwd = os.getcwd()
 
 # Check if --root appears in args (for when user puts it after the command)
 if not argparseargs.root and '--root' in argparseargs.args:
@@ -182,7 +185,7 @@ class PDEnv:
             'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__).parents[0].resolve()}"),
             'PDSHARE': get_env('PDSHARE', f"{Path(__file__).parents[0].resolve()}/../share"),
             'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
-            'PDDEST': f"{Path(get_env('PD_BASEDIR')).expanduser().resolve()}",
+            'PDDEST': f"{Path(get_env('PD_BASEDIR') or os.path.expanduser(f'~/Library/Application Support/{os.path.basename(os.path.abspath(_original_cwd))}')).expanduser().resolve()}",
         }
 
         # Mounts for the container
@@ -1470,6 +1473,51 @@ def cmd_png2tex(**kwargs):
 # ROM texture extraction: ROM → PNGs
 # ============================================================
 
+def _locate_tlist_by_signature(rom):
+    """Locate textureslist by format signature: every entry is 8 bytes,
+    word1 always == 0, word0 low 24 bits strictly monotonic, first
+    entry has offset == 0. This works on modded PD ROMs (GE-X, AIO,
+    etc.) where the copyright anchor is missing or relocated.
+
+    Returns (tlist_start, count) or (None, 0).
+    """
+    import struct
+    n_words = len(rom) // 4
+    # We test both 8-byte alignments (table starts at offset 0 or 4 mod 8).
+    best = (None, 0)
+    for align_word in (0, 1):
+        # Slice as alternating w0/w1 pairs
+        i = 0
+        # Convert: position in pair-stream; absolute byte = align_word*4 + i*8
+        # Walk pairs; when we hit (w0&0xffffff==0, w1==0), start a candidate run.
+        max_pair = (n_words - align_word) // 2
+        while i < max_pair:
+            base = (align_word + i * 2) * 4
+            w0 = struct.unpack_from('>I', rom, base)[0]
+            w1 = struct.unpack_from('>I', rom, base + 4)[0]
+            if w1 != 0 or (w0 & 0xffffff) != 0:
+                i += 1
+                continue
+            # Candidate start; extend while w1==0 and offsets monotonic and bounded.
+            run = 1
+            prev_off = 0
+            j = i + 1
+            while j < max_pair:
+                p = (align_word + j * 2) * 4
+                w0j = struct.unpack_from('>I', rom, p)[0]
+                w1j = struct.unpack_from('>I', rom, p + 4)[0]
+                off = w0j & 0xffffff
+                if w1j != 0 or off < prev_off or off > 0x800000:
+                    break
+                prev_off = off
+                run += 1
+                j += 1
+            if run > best[1] and 1000 <= run <= 6000:
+                best = (base, run)
+            i = max(j, i + 1)
+    return best
+
+
 def _extract_textures_from_rom(rom_path):
     """
     Extract all non-empty texture blobs from a Perfect Dark ROM.
@@ -1522,8 +1570,41 @@ def _extract_textures_from_rom(rom_path):
                 break
 
     if tlist_start is None:
-        print("Error: could not locate textureslist in ROM")
-        return []
+        # Fallback: format-signature scan. Works on modded ROMs where
+        # the copyright anchor is missing.
+        print("Copyright-anchored heuristic failed; falling back to "
+              "format-signature scan...")
+        tlist_start, count = _locate_tlist_by_signature(rom)
+        if tlist_start is None:
+            print("Error: could not locate textureslist in ROM")
+            return []
+        EXPECTED = count - 1  # last entry is sentinel
+        # Recover texdata_start from sentinel: the sentinel offset is
+        # the total texdata size, so texdata ends at tlist_start - PAD.
+        # In modded ROMs the gap may be non-trivial (gex has ~1 KB of
+        # trailer data), so we can't blindly assume tlist_start - last_off
+        # is the texdata start. Instead we try the vanilla offset first,
+        # then walk back from tlist_start by last_off + small padding.
+        last_off = struct.unpack_from('>I', rom, tlist_start + EXPECTED * 8)[0] & 0xffffff
+        # Try: vanilla offset for the variant; then tlist - last_off;
+        # then sniff for the first-texture sig (vanilla front-loaded).
+        candidates = [_TEXDATA_OFFSETS[idx],
+                      tlist_start - last_off,
+                      tlist_start - last_off - 0x500]
+        # Also try: search for the well-known vanilla first-tex magic
+        # (first 8 bytes of every PD-derivative ROM's texture #0).
+        magic = bytes.fromhex('460a0f000100c319')
+        m = rom.find(magic)
+        if m >= 0:
+            candidates.insert(0, m)
+        # Pick the one that yields plausible-looking blobs.
+        for cand in candidates:
+            if 0 <= cand < tlist_start:
+                # Sanity: sentinel offset must fit within rom.
+                if cand + last_off <= len(rom):
+                    texdata_start = cand
+                    print(f"Recovered texdata_start: 0x{texdata_start:x}")
+                    break
 
     print(f"Textures list: {EXPECTED} entries at ROM offset 0x{tlist_start:x}")
     print(f"Textures data: ROM offset 0x{texdata_start:x}")
@@ -1741,125 +1822,467 @@ def cmd_text_manager(**kwargs):
         print(f"Unknown subcommand: {subcmd}")
         sys.exit(1)
 
-def write_binary_dat(files_list, output_path):
-    print(f"Writing binary to {output_path}...")
+def write_binary_dat(files_list, output_path, rom_sources=None, rom_tex_map=None):
+    """Write filetable.dat.
+
+    Wire-format selection:
+      v3 — emitted when rom_tex_map is non-empty. Per-mod fragment with
+           a romTexMap block (localTexId → portTexId).
+      v2 — emitted when rom_sources is non-empty or any file has a
+           'source' block. Adds romSources block + per-file alt-ROM tail.
+      v1 — bare file table.
+
+    files_list entries may carry an optional 'source' dict. byName/byId
+    sources must already have been resolved to byOffset by
+    resolve_alt_rom_sources(); any unresolved entry is dropped from the
+    source tail with a warning.
+
+    rom_tex_map: iterable of (localTexId, portTexId) pairs, both u16.
+    """
+    rom_sources = rom_sources or []
+    rom_tex_map = list(rom_tex_map or [])
+    has_v3 = bool(rom_tex_map)
+    has_v2 = has_v3 or bool(rom_sources) or any(e.get("source") for e in files_list)
+    if has_v3:
+        version = 3
+    elif has_v2:
+        version = 2
+    else:
+        version = 1
+
+    print(f"Writing binary to {output_path} (PDFT v{version}, {len(files_list)} files, "
+          f"{len(rom_sources)} romSources, {len(rom_tex_map)} texMap entries)...")
+
+    # Map rom id -> index for altRomIdx encoding
+    rom_index = {rs["id"]: i for i, rs in enumerate(rom_sources)}
+
     with open(output_path, 'wb') as f:
         # Header
         f.write(b'PDFT')
-        f.write(struct.pack('>I', 1)) # Version 1
+        f.write(struct.pack('>I', version))
         f.write(struct.pack('>I', len(files_list)))
-        
+        if version >= 2:
+            f.write(struct.pack('>I', len(rom_sources)))
+
+            for rs in rom_sources:
+                rs_id = rs["id"].encode('utf-8') + b'\0'
+                rs_filename = rs["filename"].encode('utf-8') + b'\0'
+                if len(rs_id) > 255 or len(rs_filename) > 255:
+                    raise ValueError(f"romSource id/filename too long: {rs['id']} / {rs['filename']}")
+                expected_size = int(rs.get("expectedSize", 0)) or 0
+                flags = 0
+                if rs.get("required"):
+                    flags |= 1
+                if rs.get("strict"):
+                    flags |= 2
+                fb_map = {"skip": 0, "vanilla": 1, "error": 2}
+                fallback = fb_map.get(rs.get("fallbackBehavior", "skip"), 0)
+
+                f.write(struct.pack('>B', len(rs_id)))
+                f.write(rs_id)
+                f.write(struct.pack('>B', len(rs_filename)))
+                f.write(rs_filename)
+                f.write(struct.pack('>I', expected_size))
+                f.write(struct.pack('>BB', flags, fallback))
+                f.write(b'\0\0')  # reserved
+
         for entry in files_list:
             file_id = entry["id"]
-            name = entry["name"].encode('utf-8')
-            path = entry["path"].encode('utf-8')
-            
-            # Flags: 2 means "has path"
-            flags = 2 
+            if isinstance(file_id, str):
+                file_id = int(file_id, 16)
+            name = entry["name"].encode('utf-8') + b'\0'
+            path = entry.get("path", "").encode('utf-8') + b'\0'
+
+            flags = 0
             offset = 0
             size = 0
-            
+
+            if entry.get("path"):
+                flags |= 2
+
+            src = entry.get("source")
+            alt_tail = None
+            if src and version >= 2:
+                lookup = src.get("lookup")
+                rom_id = src.get("rom")
+                if lookup == "byOffset" and rom_id in rom_index:
+                    src_offset = src.get("offset", 0)
+                    if isinstance(src_offset, str):
+                        src_offset = int(src_offset, 16)
+                    src_size = int(src.get("size", 0))
+                    comp_map = {"1173": 1}
+                    compression = comp_map.get(src.get("compression"), 0)
+                    alt_tail = (rom_index[rom_id], src_offset, src_size, compression)
+                    flags |= 4
+                else:
+                    print(f"  Warning: file '{entry['name']}' has unresolved source (lookup={lookup}, rom={rom_id}); emitting without alt-ROM tail")
+
             f.write(struct.pack('>I', file_id))
             f.write(struct.pack('>I', flags))
             f.write(struct.pack('>I', offset))
             f.write(struct.pack('>I', size))
-            
+
             f.write(struct.pack('>H', len(name)))
             f.write(name)
-            
+
             f.write(struct.pack('>H', len(path)))
             f.write(path)
+
+            if alt_tail is not None:
+                rom_idx, src_offset, src_size, compression = alt_tail
+                f.write(struct.pack('>BIIB', rom_idx, src_offset, src_size, compression))
+
+        # PDFT v3: romTexMap block (localTexId -> portTexId)
+        if version >= 3:
+            f.write(struct.pack('>I', len(rom_tex_map)))
+            for local_id, port_id in rom_tex_map:
+                if isinstance(local_id, str):
+                    local_id = int(local_id, 16)
+                if isinstance(port_id, str):
+                    port_id = int(port_id, 16)
+                if local_id < 0 or local_id > 0xffff or port_id < 0 or port_id > 0xffff:
+                    raise ValueError(f"romTexMap entry out of u16 range: 0x{local_id:x} -> 0x{port_id:x}")
+                f.write(struct.pack('>HH', local_id, port_id))
+
+
+_alt_rom_driver_cache = {}
+
+
+def _get_alt_rom_driver(filename, search_dirs):
+    """Locate an alt ROM and return a cached PDROMDriver for it.
+
+    search_dirs is a list of directories to probe (in order). Returns
+    None if the file isn't found or leylinelib isn't importable."""
+    if filename in _alt_rom_driver_cache:
+        return _alt_rom_driver_cache[filename]
+
+    found = None
+    for d in search_dirs:
+        if not d:
+            continue
+        candidate = os.path.join(d, filename)
+        if os.path.isfile(candidate):
+            found = candidate
+            break
+
+    if not found:
+        print(f"  Warning: alt ROM '{filename}' not found in {search_dirs}")
+        _alt_rom_driver_cache[filename] = None
+        return None
+
+    try:
+        # Ensure leylinelib is importable (same setup as cmd_rom)
+        root_path = Path(__file__).parents[1]
+        lib_path = root_path / "lib/packages/python"
+        if str(lib_path) not in sys.path:
+            sys.path.insert(0, str(lib_path))
+        # Provide the env vars leylinelib insists on
+        os.environ.setdefault('PD', pd_env._pd_env_paths.get('PD', '/tmp/dummy'))
+        os.environ.setdefault('PDSHARE', pd_env._pd_env_paths.get('PDSHARE', '/tmp/dummy'))
+        os.environ.setdefault('PDPYTHON', pd_env._pd_env_paths.get('PDPYTHON', '/tmp/dummy'))
+        for key in ['GEPD_TARGET', 'GEPD_ZIP', 'GEPD_ARCHIVE', 'MOUSEINJECTOR']:
+            if key not in os.environ:
+                os.environ[key] = pd_env._pd_env_vars.get(key, '/tmp/dummy')
+        from leylinelib.pd_rom_driver import PDROMDriver
+        driver = PDROMDriver(rom_path=found)
+        _alt_rom_driver_cache[filename] = driver
+        print(f"  Opened alt ROM '{filename}' at {found}")
+        return driver
+    except Exception as e:
+        print(f"  Warning: failed to open alt ROM '{filename}': {e}")
+        _alt_rom_driver_cache[filename] = None
+        return None
+
+
+def resolve_alt_rom_sources(files_list, rom_sources, search_dirs):
+    """Walk files_list; for any entry with source.lookup in {byName, byId},
+    resolve it to a concrete byOffset using the alt ROM. Mutates the
+    entry's source dict in place. byOffset entries pass through unchanged.
+
+    Entries that fail to resolve (driver missing, name not found, etc.)
+    have their `source` removed and an unresolved-source warning logged.
+    Returns the count of entries successfully resolved."""
+    if not rom_sources:
+        return 0
+
+    rs_by_id = {rs["id"]: rs for rs in rom_sources}
+    resolved_count = 0
+    failed_count = 0
+
+    for entry in files_list:
+        src = entry.get("source")
+        if not src:
+            continue
+        lookup = src.get("lookup")
+        rom_id = src.get("rom")
+        if rom_id not in rs_by_id:
+            print(f"  Warning: '{entry.get('name')}' references unknown romSource '{rom_id}'")
+            entry.pop("source", None)
+            failed_count += 1
+            continue
+
+        if lookup == "byOffset":
+            resolved_count += 1
+            continue
+
+        rs = rs_by_id[rom_id]
+        driver = _get_alt_rom_driver(rs["filename"], search_dirs)
+        if driver is None:
+            entry.pop("source", None)
+            failed_count += 1
+            continue
+
+        if lookup == "byName":
+            alias = src.get("alias") or entry.get("name")
+            try:
+                files_in_rom = driver.get_files()
+            except Exception as e:
+                print(f"  Warning: get_files failed for '{rs['filename']}': {e}")
+                entry.pop("source", None)
+                failed_count += 1
+                continue
+            match = None
+            for finfo in files_in_rom:
+                if finfo.get("name") == alias:
+                    match = finfo
+                    break
+            if not match:
+                print(f"  Warning: '{entry.get('name')}' alias '{alias}' not found in '{rs['filename']}'")
+                entry.pop("source", None)
+                failed_count += 1
+                continue
+            entry["source"] = {
+                "rom": rom_id,
+                "lookup": "byOffset",
+                "offset": f"0x{int(match['offset']):08x}",
+                "size": int(match.get("size", 0)),
+            }
+            resolved_count += 1
+
+        elif lookup == "byId":
+            tex_cfg = rs.get("textures") or {}
+            id_str = src.get("id")
+            tex_id = int(id_str, 16) if isinstance(id_str, str) else int(id_str)
+            if entry.get("type") == "texture" and tex_cfg:
+                # textureslist entries are 8-byte records starting at tlistOffset.
+                # The 3 bytes at record+1..record+4 are the texture-data byte
+                # offset (relative to texdataOffset). The next entry's offset
+                # gives this entry's size.
+                tlist_offset = int(tex_cfg["tlistOffset"], 16)
+                tlist_count = int(tex_cfg["tlistCount"])
+                texdata_offset = int(tex_cfg["texdataOffset"], 16)
+                if tex_id >= tlist_count:
+                    print(f"  Warning: texture id 0x{tex_id:04x} >= tlistCount {tlist_count} for '{rs['filename']}'")
+                    entry.pop("source", None)
+                    failed_count += 1
+                    continue
+                try:
+                    rom_path = driver.rom_path if hasattr(driver, 'rom_path') else _alt_rom_driver_cache[rs['filename']].rom_path
+                    with open(rom_path, 'rb') as rf:
+                        rf.seek(tlist_offset + tex_id * 8)
+                        rec = rf.read(16)  # this entry + next for size delta
+                    cur_data_off = struct.unpack('>I', b'\x00' + rec[1:4])[0]
+                    nxt_data_off = struct.unpack('>I', b'\x00' + rec[9:12])[0] if len(rec) >= 12 else None
+                    if nxt_data_off is not None:
+                        tex_size = nxt_data_off - cur_data_off
+                    else:
+                        tex_size = 0
+                    if tex_size <= 0 or tex_size > 0x10000:
+                        print(f"  Warning: implausible texture size {tex_size} for id 0x{tex_id:04x} in '{rs['filename']}'")
+                        entry.pop("source", None)
+                        failed_count += 1
+                        continue
+                    abs_off = texdata_offset + cur_data_off
+                    entry["source"] = {
+                        "rom": rom_id,
+                        "lookup": "byOffset",
+                        "offset": f"0x{abs_off:08x}",
+                        "size": tex_size,
+                    }
+                    resolved_count += 1
+                except Exception as e:
+                    print(f"  Warning: failed to resolve texture id 0x{tex_id:04x} in '{rs['filename']}': {e}")
+                    entry.pop("source", None)
+                    failed_count += 1
+                    continue
+            else:
+                # Non-texture byId: index into get_files()
+                try:
+                    files_in_rom = driver.get_files()
+                    if tex_id >= len(files_in_rom):
+                        raise IndexError(f"id {tex_id} out of range")
+                    finfo = files_in_rom[tex_id]
+                    entry["source"] = {
+                        "rom": rom_id,
+                        "lookup": "byOffset",
+                        "offset": f"0x{int(finfo['offset']):08x}",
+                        "size": int(finfo.get("size", 0)),
+                    }
+                    resolved_count += 1
+                except Exception as e:
+                    print(f"  Warning: byId {tex_id} failed for '{entry.get('name')}': {e}")
+                    entry.pop("source", None)
+                    failed_count += 1
+                    continue
+        else:
+            print(f"  Warning: '{entry.get('name')}': unsupported lookup '{lookup}'")
+            entry.pop("source", None)
+            failed_count += 1
+
+    print(f"Alt-ROM source resolution: {resolved_count} resolved, {failed_count} failed")
+    if failed_count > 0:
+        print("ERROR: alt-ROM resolution had failures. Check PD_BASEDIR and that the source ROM(s) are present in the search path.", file=sys.stderr)
+        sys.exit(1)
+    return resolved_count
 
 def cmd_gendat(**kwargs):
     args = kwargs.get('args', [])
     if len(args) < 2:
-        print("Usage: pdt gendat <input.json> <output.dat>")
+        print("Usage: pdt gendat <input.json> <output.dat> [--rom-search-dir <dir>]")
         sys.exit(1)
-        
+
     input_path = args[0]
     output_path = args[1]
-    
+
+    extra_search_dirs = []
+    i = 2
+    while i < len(args):
+        if args[i] == '--rom-search-dir' and i + 1 < len(args):
+            extra_search_dirs.append(os.path.join(_original_cwd, os.path.expanduser(args[i + 1])))
+            i += 2
+        else:
+            i += 1
+
     if not os.path.exists(input_path):
         print(f"Error: {input_path} not found.")
         sys.exit(1)
-        
+
     print(f"Reading {input_path}...")
     with open(input_path, 'r') as f:
         data = json.load(f)
-        
-    # Handle both formats: list of dicts or dict with "files" key
+
+    rom_sources = []
     if isinstance(data, dict) and "files" in data:
         files_list = data["files"]
+        rom_sources = data.get("romSources", []) or []
     elif isinstance(data, list):
         files_list = data
     else:
         print("Error: Invalid JSON format. Expected list or dict with 'files' key.")
         sys.exit(1)
-        
-    write_binary_dat(files_list, output_path)
+
+    # Assign sequential IDs to entries that lack them (per-mod JSONs may
+    # omit IDs since IDs are normally assigned at merge time). gendat is
+    # mostly used for merged filetables, but allow per-mod inputs too.
+    next_id = 1
+    for entry in files_list:
+        if "id" not in entry:
+            entry["id"] = f"0x{next_id:04x}"
+            next_id += 1
+        else:
+            try:
+                cur = int(entry["id"], 16) if isinstance(entry["id"], str) else int(entry["id"])
+                if cur >= next_id:
+                    next_id = cur + 1
+            except (ValueError, TypeError):
+                pass
+
+    if rom_sources:
+        basedir = os.path.expanduser(get_env("PD_BASEDIR", ""))
+        search_dirs = list(extra_search_dirs)
+        search_dirs.append(os.path.dirname(os.path.abspath(input_path)))
+        if basedir:
+            search_dirs += [os.path.join(basedir, "roms"), basedir]
+        # de-dup
+        seen = set()
+        search_dirs = [d for d in search_dirs if not (d in seen or seen.add(d))]
+        resolve_alt_rom_sources(files_list, rom_sources, search_dirs)
+
+    write_binary_dat(files_list, output_path, rom_sources=rom_sources)
     print("Done.")
 
 def cmd_merge_filetables(**kwargs):
     args = kwargs.get('args', [])
-    # Usage: pdt merge-filetables [workspace_root] [--mod-order mod1,mod2,...]
-    
-    workspace_root = os.getcwd()
-    if len(args) > 0 and not args[0].startswith('--'):
-        workspace_root = args[0]
-        
-    mod_order = [
-        "mod_fojo",
-        "mod_gex",
-        "mod_kakariko",
-        "mod_dark_noon",
-        "mod_goldfinger_64",
-        "mod_aio"
-    ]
-    
-    # Simple arg parsing for mod-order
-    for i, arg in enumerate(args):
-        if arg == '--mod-order' and i + 1 < len(args):
-            mod_order = args[i+1].split(',')
-            
+    # Usage: pdt merge-filetables [workspace_root] [--mods-root <dir>] [--mod-order mod1,mod2,...] [--output <dir>]
+    #
+    # workspace_root: directory containing mod_xxx_filetable.json files (default: cwd)
+    # --mods-root:    directory containing mod subdirs (default: $PD_BASEDIR/mods)
+    # --mod-order:    comma-separated mod names (default: auto-detect from mods-root)
+    # --output:       output directory for filetable.json/dat (default: workspace_root)
+    #
+    # Environment:
+    #   PD_BASEDIR — base application support directory (used for --mods-root default and .dat copy)
+    #                If unset, defaults to ~/Library/Application Support/<workspace basename> when that dir exists.
+
+    basedir = os.path.expanduser(get_env("PD_BASEDIR", ""))
+    # Auto-detect basedir from the workspace folder name when PD_BASEDIR is unset.
+    if not basedir:
+        ws_name = os.path.basename(os.path.abspath(_original_cwd))
+        candidate = os.path.expanduser(f"~/Library/Application Support/{ws_name}")
+        if os.path.isdir(candidate):
+            basedir = candidate
+            print(f"Note: PD_BASEDIR not set; auto-detected basedir = {basedir}")
+    # Sanity check: warn loudly if PD_BASEDIR doesn't match the workspace folder name.
+    if basedir:
+        ws_name = os.path.basename(os.path.abspath(_original_cwd))
+        bd_name = os.path.basename(os.path.abspath(basedir))
+        if ws_name and bd_name and ws_name != bd_name:
+            print(f"Warning: workspace '{ws_name}' does not match PD_BASEDIR basename '{bd_name}'. "
+                  f"Set PD_BASEDIR=~/Library/Application Support/{ws_name} if this is unintended.", file=sys.stderr)
+
+    workspace_root = _original_cwd
+    mods_root = None
+    mod_order = None
+    output_dir = None
+
+    # Parse args
+    i = 0
+    while i < len(args):
+        if args[i] == '--mods-root' and i + 1 < len(args):
+            mods_root = os.path.join(_original_cwd, os.path.expanduser(args[i + 1]))
+            i += 2
+        elif args[i] == '--mod-order' and i + 1 < len(args):
+            mod_order = args[i + 1].split(',')
+            i += 2
+        elif args[i] == '--output' and i + 1 < len(args):
+            output_dir = os.path.join(_original_cwd, os.path.expanduser(args[i + 1]))
+            i += 2
+        elif not args[i].startswith('--'):
+            workspace_root = os.path.join(_original_cwd, args[i])
+            i += 1
+        else:
+            print(f"Unknown arg: {args[i]}", file=sys.stderr)
+            i += 1
+
+    # Resolve defaults from PD_BASEDIR
+    if mods_root is None:
+        if basedir:
+            mods_root = os.path.join(basedir, "mods")
+        else:
+            mods_root = os.path.join(workspace_root, "mods")
+
+    if output_dir is None:
+        output_dir = workspace_root
+
+    # Auto-detect mod order: find all mod_xxx_filetable.json in workspace_root
+    if mod_order is None:
+        mod_order = []
+        for fname in sorted(os.listdir(workspace_root)):
+            m = re.match(r'^(mod_\w+)_filetable\.json$', fname)
+            if m:
+                mod_order.append(m.group(1))
+        if not mod_order:
+            print("Error: no mod_xxx_filetable.json files found and --mod-order not specified", file=sys.stderr)
+            sys.exit(1)
+
     print(f"Workspace root: {workspace_root}")
-    print(f"Mod order: {mod_order}")
+    print(f"Mods root:      {mods_root}")
+    print(f"Output dir:     {output_dir}")
+    print(f"Mod order:      {mod_order}")
 
     # Helper functions
     def get_file_id_map():
-        print("Running 'pdt rom files' to generate file ID map...")
-        try:
-            # Use sys.argv[0] to call pdt
-            cmd = [sys.argv[0], 'rom', 'files', '--simple']
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            output = result.stdout
-        except subprocess.CalledProcessError as e:
-            print(f"Error running pdt rom files: {e}", file=sys.stderr)
-            sys.exit(1)
-
-        file_map = {}
-        line_regex = re.compile(r'^\s*(\d+)\s+(.+?)\s+([\d\.]+[BKM])\s+(.+)$')
-
-        start_parsing = False
-        for line in output.splitlines():
-            if "FILES (" in line and "total):" in line:
-                start_parsing = True
-                continue
-            
-            if not start_parsing:
-                continue
-                
-            if not line.strip():
-                continue
-
-            match = line_regex.match(line)
-            if match:
-                file_id = int(match.group(1))
-                file_path = match.group(4).strip()
-                file_name = os.path.basename(file_path)
-                file_map[file_name] = file_id
-                
-        print(f"Found {len(file_map)} files in ROM.")
-        return file_map
+        return _vanilla_rom_file_id_map()
 
     def parse_path_string(path_str):
         definitions = {}
@@ -1911,7 +2334,9 @@ def cmd_merge_filetables(**kwargs):
     }
 
     merged_data = {}
-    
+    rom_sources_agg = []        # list of dicts (deduped by id)
+    rom_source_owner = {}       # rom id -> owning mod name (for alt-ROM search-dir hint)
+
     for mod_name in mod_order:
         json_path = os.path.join(workspace_root, f"{mod_name}_filetable.json")
         if not os.path.exists(json_path):
@@ -1922,29 +2347,65 @@ def cmd_merge_filetables(**kwargs):
         try:
             with open(json_path, 'r') as f:
                 mod_data = json.load(f)
-                
+
+            # Aggregate any romSources declared by this mod
+            for rs in mod_data.get("romSources", []) or []:
+                rs_id = rs.get("id")
+                if not rs_id:
+                    continue
+                if rs_id in rom_source_owner:
+                    print(f"  Info: romSource '{rs_id}' already declared by '{rom_source_owner[rs_id]}'; skipping duplicate from '{mod_name}'")
+                    continue
+                rom_sources_agg.append(rs)
+                rom_source_owner[rs_id] = mod_name
+
             for file_entry in mod_data.get("files", []):
                 name = file_entry.get("name")
-                path_str = file_entry.get("path")
-                
-                if not name or not path_str:
+                path_str = file_entry.get("path", "")
+                source = file_entry.get("source")
+
+                # Entry must have either a path (loose file lookup) or a
+                # source descriptor (alt-ROM byte range). Skip entries
+                # with neither.
+                if not name or (not path_str and not source):
                     continue
-                
+
                 if name not in file_id_map:
                     max_id += 1
                     file_id_map[name] = max_id
                     print(f"  Info: Assigned new ID {max_id} to new file '{name}'.")
-                
+
                 file_id = file_id_map[name]
-                new_defs = parse_path_string(path_str)
+                new_defs = parse_path_string(path_str) if path_str else {}
                 
-                prefixed_defs = {}
-                for prefix, path in new_defs.items():
-                    meta_parts = [f"mod:{mod_name}"]
-                    if prefix:
-                        meta_parts.append(f"context:{prefix}")
-                    meta_str = ",".join(meta_parts)
-                    prefixed_defs[meta_str] = path
+                # Character files (heads, bodies, hands) and textures are
+                # universally exported with plain paths — no mod/context prefix
+                is_character = (
+                    (name.startswith('Chead') and name.endswith('Z')) or
+                    (name.startswith('C') and name.endswith('Z') and not name.startswith('Chead')) or
+                    (name.startswith('Ghand_') and name.endswith('Z'))
+                )
+                is_texture = file_entry.get('type') == 'texture'
+                has_replaces = 'replaces' in file_entry
+
+                if is_texture and not has_replaces:
+                    # Textures need mod: prefix for scoping — vanilla-range
+                    # texnums collide across mods (N64 replacers ported to PC)
+                    prefixed_defs = {}
+                    for prefix, path in new_defs.items():
+                        meta_parts = [f"mod:{mod_name}"]
+                        if prefix:
+                            meta_parts.append(f"context:{prefix}")
+                        meta_str = ",".join(meta_parts)
+                        prefixed_defs[meta_str] = path
+                else:
+                    prefixed_defs = {}
+                    for prefix, path in new_defs.items():
+                        meta_parts = [f"mod:{mod_name}"]
+                        if prefix:
+                            meta_parts.append(f"context:{prefix}")
+                        meta_str = ",".join(meta_parts)
+                        prefixed_defs[meta_str] = path
                 
                 if name in shared_files:
                     default_path = new_defs.get(None)
@@ -1957,43 +2418,71 @@ def cmd_merge_filetables(**kwargs):
                 if file_id not in merged_data:
                     merged_data[file_id] = {
                         "name": name,
-                        "definitions": {}
+                        "definitions": {},
+                        "source": None,
+                        "type": file_entry.get("type"),
                     }
-                
+
                 merged_data[file_id]["definitions"].update(new_defs)
+                if source and merged_data[file_id]["source"] is None:
+                    merged_data[file_id]["source"] = source
                 
         except json.JSONDecodeError as e:
             print(f"Error parsing {json_path}: {e}")
 
-    if max_id >= 2048:
-        print(f"WARNING: Max file ID {max_id} exceeds default ROMDATA_MAX_FILES (2048).")
+    if max_id >= 4096:
+        print(f"ERROR: Max file ID {max_id} exceeds ROMDATA_MAX_FILES (4096). Bump the engine constant before regenerating.", file=sys.stderr)
+        sys.exit(1)
 
     final_files_list = []
     for file_id in sorted(merged_data.keys()):
         entry = merged_data[file_id]
-        path_str = build_path_string(entry["definitions"])
-        final_files_list.append({
-            "id": file_id,
+        path_str = build_path_string(entry["definitions"]) if entry["definitions"] else ""
+        out_entry = {
+            "id": f"0x{file_id:04x}",
             "name": entry["name"],
-            "path": path_str
-        })
-        
-    output_json = os.path.join(workspace_root, "filetable.json")
+            "path": path_str,
+        }
+        if entry.get("source"):
+            out_entry["source"] = entry["source"]
+        if entry.get("type"):
+            out_entry["type"] = entry["type"]
+        final_files_list.append(out_entry)
+
+    # Resolve byName/byId alt-ROM sources to byOffset before binary write
+    if rom_sources_agg:
+        alt_search_dirs = []
+        if basedir:
+            for mod_name in mod_order:
+                alt_search_dirs.append(os.path.join(basedir, "mods", mod_name, "roms"))
+                alt_search_dirs.append(os.path.join(basedir, "mods", mod_name))
+            alt_search_dirs.append(os.path.join(basedir, "roms"))
+            alt_search_dirs.append(basedir)
+        alt_search_dirs.append(os.path.join(workspace_root, "roms"))
+        alt_search_dirs.append(workspace_root)
+        # de-dup while preserving order
+        seen = set()
+        alt_search_dirs = [d for d in alt_search_dirs if not (d in seen or seen.add(d))]
+        resolve_alt_rom_sources(final_files_list, rom_sources_agg, alt_search_dirs)
+
+    output_json = os.path.join(output_dir, "filetable.json")
     with open(output_json, 'w') as f:
-        json.dump({"files": final_files_list}, f, indent=4)
-    print(f"Written merged JSON to {output_json}")
+        json.dump({"files": final_files_list, "romSources": rom_sources_agg}, f, indent=4)
+    print(f"Written {len(final_files_list)} entries to {output_json}")
+
+    output_dat = os.path.join(output_dir, "filetable.dat")
+    write_binary_dat(final_files_list, output_dat, rom_sources=rom_sources_agg)
     
-    output_dat = os.path.join(workspace_root, "filetable.dat")
-    write_binary_dat(final_files_list, output_dat)
-    
-    data_dir = os.path.expanduser(get_env("PD_BASEDIR", "~/.local/share/perfectdark-friends-of-joanna/"))
-    if os.path.exists(data_dir):
-        dest_path = os.path.join(data_dir, "filetable.dat")
-        print(f"Copying to {dest_path}...")
-        with open(output_dat, 'rb') as src, open(dest_path, 'wb') as dst:
-            dst.write(src.read())
-    else:
-        print(f"Data directory {data_dir} not found. Skipping copy.")
+    # Copy to PD_BASEDIR if set and different from output_dir
+    if basedir and os.path.isdir(basedir):
+        for src_file, name in [(output_dat, "filetable.dat"), (output_json, "filetable.json")]:
+            dest_path = os.path.join(basedir, name)
+            if os.path.abspath(dest_path) != os.path.abspath(src_file):
+                print(f"Copying to {dest_path}...")
+                with open(src_file, 'rb') as src, open(dest_path, 'wb') as dst:
+                    dst.write(src.read())
+    elif basedir:
+        print(f"Data directory {basedir} not found. Skipping copy.")
 
 def cmd_genjson(**kwargs):
     args = kwargs.get('args', [])
@@ -2046,7 +2535,7 @@ def cmd_genjson(**kwargs):
                 continue
 
             files.append({
-                "id": file_id,
+                "id": f"0x{file_id:04x}",
                 "name": file_name,
                 "path": file_path
             })
@@ -2058,12 +2547,225 @@ def cmd_genjson(**kwargs):
     
     print(f"Generated {output_path} with {len(files)} entries.")
 
+# ---------------------------------------------------------------
+# Vanilla ROM file ID map (cached). Used by merge-filetables and
+# build-mod-filetable to resolve `replaces:` to vanilla IDs.
+# ---------------------------------------------------------------
+_vanilla_rom_file_id_map_cache = None
+
+def _vanilla_rom_file_id_map():
+    global _vanilla_rom_file_id_map_cache
+    if _vanilla_rom_file_id_map_cache is not None:
+        return _vanilla_rom_file_id_map_cache
+    print("Running 'pdt rom files' to generate vanilla file ID map...")
+    try:
+        cmd = [sys.argv[0], 'rom', 'files', '--simple']
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        output = result.stdout
+    except subprocess.CalledProcessError as e:
+        print(f"Error running pdt rom files: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    file_map = {}
+    line_regex = re.compile(r'^\s*(\d+)\s+(.+?)\s+([\d\.]+[BKM])\s+(.+)$')
+    start_parsing = False
+    for line in output.splitlines():
+        if "FILES (" in line and "total):" in line:
+            start_parsing = True
+            continue
+        if not start_parsing or not line.strip():
+            continue
+        match = line_regex.match(line)
+        if match:
+            file_id = int(match.group(1))
+            file_path = match.group(4).strip()
+            file_name = os.path.basename(file_path)
+            file_map[file_name] = file_id
+
+    print(f"Found {len(file_map)} files in vanilla ROM.")
+    _vanilla_rom_file_id_map_cache = file_map
+    return file_map
+
+
+def cmd_build_mod_filetable(**kwargs):
+    """Build a per-mod PDFT v3 fragment.
+
+    Usage:
+      pdt build-mod-filetable <mod-name> [--workspace <dir>] [--output <dir>]
+                                         [--vanilla-tex-count <N>]
+
+    Inputs:
+      <workspace>/<mod-name>_filetable.json     (mod manifest)
+      <workspace>/<mod-name>_texmap.json        (optional, persisted texMap)
+
+    Output:
+      <output>/filetable.dat                    (default: <workspace>/<mod-name>/)
+      <workspace>/<mod-name>_texmap.json        (updated with any new allocations)
+
+    Local file ID allocation:
+      - replaces: <vanilla-name>  → vanilla file ID (looked up via 'pdt rom files')
+      - new files                 → allocated 2018+, sorted by name (deterministic)
+
+    Texture port ID allocation:
+      - localTexId from JSON (`textureId` field)
+      - portTexId persisted in <mod-name>_texmap.json so model bytes stay stable
+      - new textures get next-available port ID >= --vanilla-tex-count (default 3503)
+    """
+    args = kwargs.get('args', [])
+    if not args or args[0].startswith('--'):
+        print("Usage: pdt build-mod-filetable <mod-name> [--workspace <dir>] [--output <dir>] [--vanilla-tex-count <N>]",
+              file=sys.stderr)
+        sys.exit(1)
+
+    mod_name = args[0]
+    workspace = _original_cwd
+    output_dir = None
+    vanilla_tex_count = 3503  # NUM_TEXTURES default; must match engine constants.h
+
+    i = 1
+    while i < len(args):
+        if args[i] == '--workspace' and i + 1 < len(args):
+            workspace = os.path.join(_original_cwd, os.path.expanduser(args[i + 1]))
+            i += 2
+        elif args[i] == '--output' and i + 1 < len(args):
+            output_dir = os.path.join(_original_cwd, os.path.expanduser(args[i + 1]))
+            i += 2
+        elif args[i] == '--vanilla-tex-count' and i + 1 < len(args):
+            vanilla_tex_count = int(args[i + 1], 0)
+            i += 2
+        else:
+            print(f"Unknown arg: {args[i]}", file=sys.stderr)
+            sys.exit(1)
+
+    json_path = os.path.join(workspace, f"{mod_name}_filetable.json")
+    texmap_path = os.path.join(workspace, f"{mod_name}_texmap.json")
+    if not os.path.isfile(json_path):
+        print(f"Error: {json_path} not found", file=sys.stderr)
+        sys.exit(1)
+    if output_dir is None:
+        output_dir = os.path.join(workspace, mod_name)
+    os.makedirs(output_dir, exist_ok=True)
+
+    with open(json_path, 'r') as f:
+        manifest = json.load(f)
+
+    # Load existing texmap (for stability across rebuilds)
+    texmap = {}  # localTexId (int) -> portTexId (int)
+    if os.path.isfile(texmap_path):
+        with open(texmap_path, 'r') as f:
+            raw = json.load(f)
+        for k, v in raw.get("entries", {}).items():
+            texmap[int(k, 0) if isinstance(k, str) else int(k)] = int(v, 0) if isinstance(v, str) else int(v)
+        print(f"Loaded {len(texmap)} existing texMap entries from {texmap_path}")
+
+    # Partition manifest entries
+    files_in = manifest.get("files", []) or []
+    rom_sources = manifest.get("romSources", []) or []
+
+    file_entries = []   # non-texture entries (model/setup/prop)
+    tex_entries = []    # texture entries
+    for e in files_in:
+        if e.get("type") == "texture":
+            tex_entries.append(e)
+        else:
+            file_entries.append(e)
+
+    # Resolve any byName/byId alt-ROM sources to byOffset before writing.
+    # Use the workspace and basedir as search paths.
+    basedir = os.path.expanduser(get_env("PD_BASEDIR", "")) or ""
+    if not basedir:
+        ws_name = os.path.basename(os.path.abspath(_original_cwd))
+        candidate = os.path.expanduser(f"~/Library/Application Support/{ws_name}")
+        if os.path.isdir(candidate):
+            basedir = candidate
+    search_dirs = [output_dir, os.path.join(basedir, "mods", mod_name) if basedir else None,
+                   workspace, basedir]
+    if rom_sources:
+        resolved = resolve_alt_rom_sources(file_entries + tex_entries, rom_sources, search_dirs)
+        print(f"Resolved {resolved} alt-ROM sources")
+
+    # Allocate local file IDs
+    vanilla_map = _vanilla_rom_file_id_map()
+    vanilla_max = max(vanilla_map.values()) if vanilla_map else 0
+    next_local_id = max(vanilla_max + 1, 2018)
+
+    # Sort new (non-replacer) files by name for determinism
+    file_entries_sorted = sorted(file_entries, key=lambda e: (0 if e.get("replaces") else 1, e.get("name", "")))
+
+    out_files = []
+    for e in file_entries_sorted:
+        name = e.get("name")
+        if not name:
+            continue
+        replaces = e.get("replaces")
+        if replaces:
+            if replaces not in vanilla_map:
+                print(f"  Warning: '{name}' replaces unknown vanilla file '{replaces}'; skipping", file=sys.stderr)
+                continue
+            local_id = vanilla_map[replaces]
+        else:
+            local_id = next_local_id
+            next_local_id += 1
+        out_e = dict(e)
+        out_e["id"] = local_id
+        out_files.append(out_e)
+
+    # Allocate texture port IDs (persistent)
+    used_ports = set(texmap.values())
+    next_port_id = vanilla_tex_count
+    def alloc_port():
+        nonlocal next_port_id
+        while next_port_id in used_ports:
+            next_port_id += 1
+        port = next_port_id
+        used_ports.add(port)
+        next_port_id += 1
+        return port
+
+    rom_tex_map_pairs = []  # (localTexId, portTexId), sorted by localTexId
+    tex_entries_sorted = sorted(tex_entries, key=lambda e: int(e.get("textureId", "0"), 0)
+                                 if isinstance(e.get("textureId"), str) else int(e.get("textureId", 0)))
+    for e in tex_entries_sorted:
+        tid = e.get("textureId")
+        if tid is None:
+            print(f"  Warning: texture '{e.get('name')}' missing textureId; skipping", file=sys.stderr)
+            continue
+        local_tex_id = int(tid, 0) if isinstance(tid, str) else int(tid)
+        if local_tex_id not in texmap:
+            texmap[local_tex_id] = alloc_port()
+        port_tex_id = texmap[local_tex_id]
+        rom_tex_map_pairs.append((local_tex_id, port_tex_id))
+
+        # Texture entries also need a file-table id so engine can locate
+        # bytes (loose path or alt-ROM source). Use portTexId as the local
+        # id — keeps texture file-ids in their own range >= vanilla_tex_count.
+        out_e = dict(e)
+        out_e["id"] = port_tex_id
+        out_files.append(out_e)
+
+    # Persist texmap
+    with open(texmap_path, 'w') as f:
+        json.dump({
+            "modName": mod_name,
+            "vanillaTexCount": vanilla_tex_count,
+            "entries": {f"0x{k:04x}": f"0x{v:04x}" for k, v in sorted(texmap.items())},
+        }, f, indent=2)
+    print(f"Persisted {len(texmap)} texMap entries to {texmap_path}")
+
+    # Emit fragment
+    out_path = os.path.join(output_dir, "filetable.dat")
+    write_binary_dat(out_files, out_path, rom_sources=rom_sources, rom_tex_map=rom_tex_map_pairs)
+    print(f"Wrote per-mod fragment: {out_path} "
+          f"({len(out_files)} entries, {len(rom_tex_map_pairs)} texMap, {len(rom_sources)} romSources)")
+
+
 commands = {
   'build-port' : cmd_build_port,
   'rom': cmd_rom,
     'gendat': cmd_gendat,
     'genjson': cmd_genjson,
     'merge-filetables': cmd_merge_filetables,
+    'build-mod-filetable': cmd_build_mod_filetable,
     'tex2png': cmd_tex2png,
     'png2tex': cmd_png2tex,
     'tex-scan': cmd_rom_tex_scan,

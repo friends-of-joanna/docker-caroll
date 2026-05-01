@@ -6,3 +6,6 @@ save
 __pycache__
 *.exe
 *_data.json
+.venv
+*.egg-info
+*.o

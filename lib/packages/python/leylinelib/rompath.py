@@ -69,15 +69,34 @@ class ROMPath:
         return self._rom_data
     
     def _detect_perfect_dark(self, data: bytes) -> bool:
-        """Detect Perfect Dark ROM"""
+        """Detect Perfect Dark ROM (or PD-format derivative such as GE-X).
+
+        Modded PD ROMs rebrand the cartridge title (e.g. "GoldenEye X"),
+        so a title-only check is too strict. We accept any ROM that:
+          - matches the standard PD title, OR
+          - exposes the PD-format compressed data segment magic 0x1173
+            at one of the known PD per-variant data offsets.
+        """
         if len(data) < 0x34:
             return False
+
+        # Fast-path: stock PD title.
         title_bytes = data[0x20:0x30]
         try:
             title = title_bytes.decode('ascii').strip()
-            return title.lower() == "perfect dark"
+            if title.lower() == "perfect dark":
+                return True
         except UnicodeDecodeError:
-            return False
+            pass
+
+        # Content-based fallback for modded / rebranded PD ROMs.
+        # Any of the per-variant data segment offsets carrying 0x1173
+        # is a strong signal this is a PD-format ROM.
+        candidate_data_offsets = (0x30850, 0x39850)
+        for off in candidate_data_offsets:
+            if off + 2 <= len(data) and data[off:off + 2] == b'\x11\x73':
+                return True
+        return False
     
     def detect_rom_type(self) -> str:
         """Detect the type of ROM using configured detectors"""
