@@ -5,9 +5,7 @@ merge-heads: Build mpHeadsAndBodiesTable.json and .dat from vanilla source + mod
 Usage:
     merge-heads --pd-src <pd-modloader-src>
     merge-heads --pd-src . --mod-order mod_fojo,mod_gex
-    PD_BASEDIR=~/Library/Application\ Support/pd-modloader merge-heads --pd-src .
 
-All flags are optional when PD_BASEDIR is set:
     --pd-src     pd-modloader source root (default: cwd)
     --filetable  merged filetable.json    (default: $PD_BASEDIR/filetable.json)
     --mods-root  mods directory           (default: $PD_BASEDIR/mods)
@@ -781,17 +779,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="Build mpHeadsAndBodiesTable from vanilla source + mod modconfig.txt files",
         epilog="""
-Environment variables:
-  PD_BASEDIR   Base application support directory. Used to resolve defaults:
-                 --mods-root  defaults to $PD_BASEDIR/mods
-                 --filetable  defaults to $PD_BASEDIR/filetable.json
-                 --output     defaults to $PD_BASEDIR
-               Also copies .dat to $PD_BASEDIR if set.
 
 Examples:
   merge-heads --pd-src /path/to/pd-modloader
   merge-heads --pd-src . --mod-order mod_fojo,mod_gex
-  PD_BASEDIR=~/Library/Application\\ Support/pd-modloader merge-heads --pd-src .
         """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -804,7 +795,7 @@ Examples:
     parser.add_argument("--mod-order", default=None,
                         help="Comma-separated list of mod names to include (default: auto-detect from mods-root)")
     parser.add_argument("--output", default=None,
-                        help="Output directory for .json and .dat files (default: $PD_BASEDIR or cwd)")
+                        help="Output directory for .json and .dat files (default:  cwd)")
 
     args = parser.parse_args()
 
@@ -821,24 +812,18 @@ Examples:
         inferred_basedir = os.path.dirname(os.path.normpath(mods_dir))
         if not basedir or basedir != inferred_basedir:
             basedir = inferred_basedir
-    elif basedir:
-        mods_dir = os.path.join(basedir, "mods")
     else:
         mods_dir = os.path.join(pd_src, "mods")
 
     # Resolve --filetable (uses basedir, possibly inferred from --mods-root)
     if args.filetable:
         filetable_path = os.path.expanduser(args.filetable)
-    elif basedir:
-        filetable_path = os.path.join(basedir, "filetable.json")
     else:
         filetable_path = os.path.join(pd_src, "filetable.json")
 
     # Resolve --output (uses basedir, possibly inferred from --mods-root)
     if args.output:
         output_dir = os.path.expanduser(args.output)
-    elif basedir:
-        output_dir = basedir
     else:
         output_dir = os.getcwd()
 
@@ -860,8 +845,6 @@ Examples:
     print(f"filetable:  {filetable_path}")
     print(f"mods-root:  {mods_dir}")
     print(f"output:     {output_dir}")
-    if basedir:
-        print(f"PD_BASEDIR: {basedir}")
 
     # Validate
     for p in [files_h, constants_h, robot_c, mplayer_c, mod_c]:
@@ -961,13 +944,6 @@ Examples:
     write_json(hab, mp_heads, mp_bodies, json_path)
     write_dat(hab, mp_heads, mp_bodies, dat_path)
 
-    # Copy to PD_BASEDIR if set and different from output_dir
-    if basedir and os.path.isdir(basedir):
-        dest_path = os.path.join(basedir, "mpHeadsAndBodiesTable.dat")
-        if os.path.abspath(dest_path) != os.path.abspath(dat_path):
-            print(f"Copying to {dest_path}...")
-            import shutil
-            shutil.copy2(dat_path, dest_path)
 
     print("\nDone!")
 
