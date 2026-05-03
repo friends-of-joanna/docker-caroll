@@ -176,16 +176,21 @@ class PDEnv:
             and a not in self._pd_env_vars
         ]
 
-        # Paths used in the environment
+        # Paths used in the environment.
+        # PD_BASEDIR / PD_MODDIR / PDDEST must be set explicitly by the
+        # caller (or via --basedir / --moddir CLI args). No autodetection.
+        pd_basedir = get_env('PD_BASEDIR')
+        pd_moddir = get_env('PD_MODDIR', os.path.join(_original_cwd, 'mods'))
+        pddest = get_env('PDDEST', pd_basedir or os.path.join(_original_cwd, 'dist'))
         self._pd_env_paths = {
             'PD': get_env('PD'),
             'PDTOOLS': get_env('PDTOOLS'),
-            'PD_MODDIR': get_env('PD_MODDIR'),
+            'PD_MODDIR': pd_moddir,
             'PDPSAKE': get_env('PDPSAKE', f"{Path(__file__).parents[1].resolve()}/scripts/psake"),
             'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__).parents[0].resolve()}"),
             'PDSHARE': get_env('PDSHARE', f"{Path(__file__).parents[0].resolve()}/../share"),
             'LEYLINELIB': get_env('LEYLINELIB', str(Path(__file__).parents[1] / "lib/packages/python")),
-            'PDDEST': f"{Path(get_env('PD_BASEDIR') or os.path.expanduser(f'~/Library/Application Support/{os.path.basename(os.path.abspath(_original_cwd))}')).expanduser().resolve()}",
+            'PDDEST': str(Path(pddest).expanduser().resolve()),
         }
 
         # Mounts for the container
@@ -2131,7 +2136,7 @@ def resolve_alt_rom_sources(files_list, rom_sources, search_dirs):
 
     print(f"Alt-ROM source resolution: {resolved_count} resolved, {failed_count} failed")
     if failed_count > 0:
-        print("ERROR: alt-ROM resolution had failures. Check PD_BASEDIR and that the source ROM(s) are present in the search path.", file=sys.stderr)
+        print("ERROR: alt-ROM resolution had failures. Pass --rom-search-dir <dir> for each location containing the source ROM(s).", file=sys.stderr)
         sys.exit(1)
     return resolved_count
 
@@ -2188,11 +2193,10 @@ def cmd_gendat(**kwargs):
                 pass
 
     if rom_sources:
-        basedir = os.path.expanduser(get_env("PD_BASEDIR", ""))
+        # ROM search dirs come exclusively from --rom-search-dir flags
+        # plus the directory of the input JSON. No env-var fallback.
         search_dirs = list(extra_search_dirs)
         search_dirs.append(os.path.dirname(os.path.abspath(input_path)))
-        if basedir:
-            search_dirs += [os.path.join(basedir, "roms"), basedir]
         # de-dup
         seen = set()
         search_dirs = [d for d in search_dirs if not (d in seen or seen.add(d))]
@@ -2206,29 +2210,12 @@ def cmd_merge_filetables(**kwargs):
     # Usage: pdt merge-filetables [workspace_root] [--mods-root <dir>] [--mod-order mod1,mod2,...] [--output <dir>]
     #
     # workspace_root: directory containing mod_xxx_filetable.json files (default: cwd)
-    # --mods-root:    directory containing mod subdirs (default: $PD_BASEDIR/mods)
+    # --mods-root:    directory containing mod subdirs (default: <workspace_root>/mods)
     # --mod-order:    comma-separated mod names (default: auto-detect from mods-root)
     # --output:       output directory for filetable.json/dat (default: workspace_root)
     #
-    # Environment:
-    #   PD_BASEDIR — base application support directory (used for --mods-root default and .dat copy)
-    #                If unset, defaults to ~/Library/Application Support/<workspace basename> when that dir exists.
-
-    basedir = os.path.expanduser(get_env("PD_BASEDIR", ""))
-    # Auto-detect basedir from the workspace folder name when PD_BASEDIR is unset.
-    if not basedir:
-        ws_name = os.path.basename(os.path.abspath(_original_cwd))
-        candidate = os.path.expanduser(f"~/Library/Application Support/{ws_name}")
-        if os.path.isdir(candidate):
-            basedir = candidate
-            print(f"Note: PD_BASEDIR not set; auto-detected basedir = {basedir}")
-    # Sanity check: warn loudly if PD_BASEDIR doesn't match the workspace folder name.
-    if basedir:
-        ws_name = os.path.basename(os.path.abspath(_original_cwd))
-        bd_name = os.path.basename(os.path.abspath(basedir))
-        if ws_name and bd_name and ws_name != bd_name:
-            print(f"Warning: workspace '{ws_name}' does not match PD_BASEDIR basename '{bd_name}'. "
-                  f"Set PD_BASEDIR=~/Library/Application Support/{ws_name} if this is unintended.", file=sys.stderr)
+    # No env-var autodetection: pass --mods-root / --output explicitly when
+    # the defaults aren't appropriate.
 
     workspace_root = _original_cwd
     mods_root = None
@@ -2254,12 +2241,9 @@ def cmd_merge_filetables(**kwargs):
             print(f"Unknown arg: {args[i]}", file=sys.stderr)
             i += 1
 
-    # Resolve defaults from PD_BASEDIR
+    # Resolve workspace-relative defaults
     if mods_root is None:
-        if basedir:
-            mods_root = os.path.join(basedir, "mods")
-        else:
-            mods_root = os.path.join(workspace_root, "mods")
+        mods_root = os.path.join(workspace_root, "mods")
 
     if output_dir is None:
         output_dir = workspace_root
@@ -2313,25 +2297,25 @@ def cmd_merge_filetables(**kwargs):
     
     print(f"Max ROM File ID: {max_id}")
 
-    reserved_files = {
-        "Ccarroll2Z": 2014,
-        "Cskedar2Z": 2015,
-        "Ghand_carollZ": 2016,
-        "Ghand_skedarZ": 2017
-    }
+    # reserved_files = {
+    #     "Ccarroll2Z": 2014,
+    #     "Cskedar2Z": 2015,
+    #     "Ghand_carollZ": 2016,
+    #     "Ghand_skedarZ": 2017
+    # }
+    # 
+    # for name, fid in reserved_files.items():
+    #     if name not in file_id_map:
+    #         file_id_map[name] = fid
+    #         if fid > max_id:
+    #             max_id = fid
+    #     else:
+    #         print(f"  Warning: '{name}' already exists in ROM map with ID {file_id_map[name]}. Skipping reservation.")
     
-    for name, fid in reserved_files.items():
-        if name not in file_id_map:
-            file_id_map[name] = fid
-            if fid > max_id:
-                max_id = fid
-        else:
-            print(f"  Warning: '{name}' already exists in ROM map with ID {file_id_map[name]}. Skipping reservation.")
-    
-    shared_files = {
-        "CheadgreyZ", "Cskedar2Z", "Ghand_skedarZ", "Ccarroll2Z",
-        "Ghand_carollZ", "Ghand_dr_carrollZ", "Ghand_dr_carroll", "Ghand_caroll"
-    }
+    # shared_files = {
+    #     "CheadgreyZ", "Cskedar2Z", "Ghand_skedarZ", "Ccarroll2Z",
+    #     "Ghand_carollZ", "Ghand_dr_carrollZ", "Ghand_dr_carroll", "Ghand_caroll"
+    # }
 
     merged_data = {}
     rom_sources_agg = []        # list of dicts (deduped by id)
@@ -2407,11 +2391,11 @@ def cmd_merge_filetables(**kwargs):
                         meta_str = ",".join(meta_parts)
                         prefixed_defs[meta_str] = path
                 
-                if name in shared_files:
-                    default_path = new_defs.get(None)
-                    if default_path:
-                        prefixed_defs[None] = default_path
-                        print(f"  Info: Added shared default path for '{name}': {default_path}")
+                # if name in shared_files:
+                #     default_path = new_defs.get(None)
+                #     if default_path:
+                #         prefixed_defs[None] = default_path
+                #         print(f"  Info: Added shared default path for '{name}': {default_path}")
 
                 new_defs = prefixed_defs
 
@@ -2452,12 +2436,12 @@ def cmd_merge_filetables(**kwargs):
     # Resolve byName/byId alt-ROM sources to byOffset before binary write
     if rom_sources_agg:
         alt_search_dirs = []
-        if basedir:
-            for mod_name in mod_order:
-                alt_search_dirs.append(os.path.join(basedir, "mods", mod_name, "roms"))
-                alt_search_dirs.append(os.path.join(basedir, "mods", mod_name))
-            alt_search_dirs.append(os.path.join(basedir, "roms"))
-            alt_search_dirs.append(basedir)
+        # if basedir:
+        #     for mod_name in mod_order:
+        #         alt_search_dirs.append(os.path.join(basedir, "mods", mod_name, "roms"))
+        #         alt_search_dirs.append(os.path.join(basedir, "mods", mod_name))
+        #     alt_search_dirs.append(os.path.join(basedir, "roms"))
+        #     alt_search_dirs.append(basedir)
         alt_search_dirs.append(os.path.join(workspace_root, "roms"))
         alt_search_dirs.append(workspace_root)
         # de-dup while preserving order
@@ -2472,17 +2456,6 @@ def cmd_merge_filetables(**kwargs):
 
     output_dat = os.path.join(output_dir, "filetable.dat")
     write_binary_dat(final_files_list, output_dat, rom_sources=rom_sources_agg)
-    
-    # Copy to PD_BASEDIR if set and different from output_dir
-    if basedir and os.path.isdir(basedir):
-        for src_file, name in [(output_dat, "filetable.dat"), (output_json, "filetable.json")]:
-            dest_path = os.path.join(basedir, name)
-            if os.path.abspath(dest_path) != os.path.abspath(src_file):
-                print(f"Copying to {dest_path}...")
-                with open(src_file, 'rb') as src, open(dest_path, 'wb') as dst:
-                    dst.write(src.read())
-    elif basedir:
-        print(f"Data directory {basedir} not found. Skipping copy.")
 
 def cmd_genjson(**kwargs):
     args = kwargs.get('args', [])
@@ -2671,15 +2644,8 @@ def cmd_build_mod_filetable(**kwargs):
             file_entries.append(e)
 
     # Resolve any byName/byId alt-ROM sources to byOffset before writing.
-    # Use the workspace and basedir as search paths.
-    basedir = os.path.expanduser(get_env("PD_BASEDIR", "")) or ""
-    if not basedir:
-        ws_name = os.path.basename(os.path.abspath(_original_cwd))
-        candidate = os.path.expanduser(f"~/Library/Application Support/{ws_name}")
-        if os.path.isdir(candidate):
-            basedir = candidate
-    search_dirs = [output_dir, os.path.join(basedir, "mods", mod_name) if basedir else None,
-                   workspace, basedir]
+    # Search dirs are workspace-relative; pass --rom-search-dir for extras.
+    search_dirs = [output_dir, os.path.join(workspace, "mods", mod_name), workspace]
     if rom_sources:
         resolved = resolve_alt_rom_sources(file_entries + tex_entries, rom_sources, search_dirs)
         print(f"Resolved {resolved} alt-ROM sources")

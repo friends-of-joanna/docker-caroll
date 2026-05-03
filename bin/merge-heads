@@ -7,10 +7,10 @@ Usage:
     merge-heads --pd-src . --mod-order mod_fojo,mod_gex
 
     --pd-src     pd-modloader source root (default: cwd)
-    --filetable  merged filetable.json    (default: $PD_BASEDIR/filetable.json)
-    --mods-root  mods directory           (default: $PD_BASEDIR/mods)
+    --filetable  merged filetable.json    (default: <pd-src>/filetable.json)
+    --mods-root  mods directory           (default: <pd-src>/mods)
     --mod-order  comma-separated mod list (default: auto-detect from mods-root)
-    --output     output directory         (default: $PD_BASEDIR or cwd)
+    --output     output directory         (default: cwd)
 
 Produces:
     mpHeadsAndBodiesTable.json  (intermediate, human-readable)
@@ -789,39 +789,30 @@ Examples:
     parser.add_argument("--pd-src", default=None,
                         help="Path to pd-modloader source root (default: cwd)")
     parser.add_argument("--filetable", default=None,
-                        help="Path to merged filetable.json (default: $PD_BASEDIR/filetable.json)")
+                        help="Path to merged filetable.json (default: <pd-src>/filetable.json)")
     parser.add_argument("--mods-root", default=None,
-                        help="Path to mods directory containing mod_fojo/, mod_gex/, etc. (default: $PD_BASEDIR/mods)")
+                        help="Path to mods directory containing mod_fojo/, mod_gex/, etc. (default: <pd-src>/mods)")
     parser.add_argument("--mod-order", default=None,
                         help="Comma-separated list of mod names to include (default: auto-detect from mods-root)")
     parser.add_argument("--output", default=None,
-                        help="Output directory for .json and .dat files (default:  cwd)")
+                        help="Output directory for .json and .dat files (default: cwd)")
 
     args = parser.parse_args()
 
-    basedir = os.path.expanduser(os.environ.get("PD_BASEDIR", ""))
-
-    # Resolve --pd-src
+    # Resolve --pd-src (workspace root)
     pd_src = os.path.expanduser(args.pd_src) if args.pd_src else os.getcwd()
 
-    # Resolve --mods-root first (it can override basedir for other defaults)
+    # All defaults are workspace-relative; no PD_BASEDIR autodetection.
     if args.mods_root:
         mods_dir = os.path.expanduser(args.mods_root)
-        # If mods-root was explicit, infer basedir from its parent
-        # (e.g. --mods-root .../pd-modloader/mods -> basedir = .../pd-modloader)
-        inferred_basedir = os.path.dirname(os.path.normpath(mods_dir))
-        if not basedir or basedir != inferred_basedir:
-            basedir = inferred_basedir
     else:
         mods_dir = os.path.join(pd_src, "mods")
 
-    # Resolve --filetable (uses basedir, possibly inferred from --mods-root)
     if args.filetable:
         filetable_path = os.path.expanduser(args.filetable)
     else:
         filetable_path = os.path.join(pd_src, "filetable.json")
 
-    # Resolve --output (uses basedir, possibly inferred from --mods-root)
     if args.output:
         output_dir = os.path.expanduser(args.output)
     else:
