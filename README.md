@@ -106,3 +106,71 @@ This project's Dockerfile can be used as a reference implementation for building
 
 Take care to also set `*_HOST` duplicate versions of path-like `docker-caroll` / `perfect-dark` - related environment variables (except SSH_AUTH)
 
+## project-local config: `.pdt.toml`
+
+`pdt` walks up from the current directory looking for a `.pdt.toml`
+(or `.pdt.json`) file, falling back to `~/.config/pdt.toml`. Anything
+in the file's `[env]` section is merged into the environment as a
+**fallback**: real environment variables always win.
+
+This means you can drop a checked-in (or per-machine) config next to
+your perfect-dark worktree instead of maintaining a long shell-export
+preamble.
+
+```toml
+# ~/src/pd/perfect-dark-foj/.pdt.toml
+[env]
+PD          = "/Users/kara/src/pd/perfect-dark-foj"
+PDTOOLS     = "/Users/kara/src/pd/pdtools"
+PD_MODDIR   = "/Users/kara/Library/Application Support/perfectdark-friends-of-joanna/mods"
+ROMID       = "ntsc-final"
+
+[remote-build]
+remote      = "linuxbox"
+remote_path = "/home/kara/build/foj-n64"
+jobs        = 12
+ssh_opts    = ["-o", "ControlPath=~/.ssh/cm-%r@%h:%p"]
+```
+
+`pdt` only loads the file if it finds one — there is no requirement
+to use it. Verbosity flags: `pdt -v` (info), `pdt -vv` (debug),
+`pdt -q` (errors only). All log output goes to stderr; stdout is
+reserved for command payloads.
+
+## remote N64 builds: `pdt build-n64-remote`
+
+The macOS dev box can't build N64 ROMs, but a remote Linux box with
+the IDO toolchain installed can. The `build-n64-remote` subcommand
+runs the four-step rsync → ssh build → ssh tar → rsync-back loop:
+
+```sh
+# one-shot, all flags on the CLI
+pdt build-n64-remote \
+  --remote linuxbox \
+  --remote-path /home/kara/build/foj-n64 \
+  --source ~/src/pd/perfect-dark-foj-n64 \
+  --out ~/build-output \
+  --jobs 12
+
+# or, with .pdt.toml [remote-build] populated:
+pdt build-n64-remote --tag $(date -u +%Y%m%d)
+```
+
+Useful flags:
+- `--dry-run` — print the four argv lists without executing.
+- `--no-rsync-back` — leave the tarball on the remote, fetch later.
+- `--tag` — explicit tag for the artifact filename (default: UTC ts).
+- `--ssh-opt OPT` — repeatable extra `ssh` argv tokens.
+
+> **Footgun:** `argparse` treats `-o` as a flag, so `--ssh-opt -o`
+> won't parse. Use `--ssh-opt=-o --ssh-opt=ControlPath=…`, **or**
+> (recommended) drop your options into `~/.ssh/config` for the host
+> and skip `--ssh-opt` entirely. The same applies when wiring
+> `ssh_opts = [...]` in `.pdt.toml` — each token is its own list
+> entry, so `["-o", "ControlPath=..."]` works as expected.
+
+The build target on the remote is whatever `pdt psake --tasklist
+<TASKLIST>` does in that worktree (default: `foj`); if your remote
+psake task is named something else, pass `--tasklist NAME`.
+
+

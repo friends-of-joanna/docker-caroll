@@ -1,0 +1,385 @@
+"""
+pd_remote_build
+===============
+
+Lightweight remote-build orchestrator for the Perfect Dark N64 decomp.
+
+The Mac dev box can't build N64 ROMs directly, but a remote Linux box
+can. This module wraps a one-shot rsync → ssh build → rsync-back loop
+that drops a tarball of the build artifacts into a local output dir.
+
+Design
+------
+* All side effects (rsync, ssh, mkdir, file IO) go through small adapter
+  functions that take a ``runner`` callable. The default runner is
+  ``subprocess.run`` with ``check=True``. Tests inject a fake runner
+  that records argv lists and returns canned exit codes.
+* The orchestrator is a pure-Python class — no global state, no env
+  reads, no chdir. The CLI wrapper is thin and only assembles a
+  ``RemoteBuildSpec`` from argv before calling ``RemoteBuilder.run()``.
+* Defaults match the docker-caroll psake task names ("foj") and the
+  on-disk layout produced by ``mk-moddir``.
+
+Public API
+----------
+* :class:`RemoteBuildSpec` — input parameters.
+* :class:`RemoteBuilder` — orchestrator.
+* :func:`build_argv_rsync_push` / :func:`build_argv_rsync_pull` /
+  :func:`build_argv_ssh_build` / :func:`build_argv_ssh_archive` —
+  pure argv-building helpers, exposed for unit testing.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as _dt
+import os
+import shlex
+import subprocess
+from pathlib import Path
+from typing import Callable, Iterable, List, Optional, Sequence
+
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+
+#: Paths excluded from the source rsync push. These are derived/cache
+#: directories that the remote will (re)generate, plus large state we
+#: don't need on the remote.
+DEFAULT_RSYNC_EXCLUDES: tuple[str, ...] = (
+    "build/",
+    "dist/",
+    "mods/",
+    ".git/",
+    ".venv/",
+    "__pycache__/",
+    "*.o",
+    "*.pyc",
+    ".DS_Store",
+)
+
+#: Default psake tasklist used to produce a foj N64 build with mod assets.
+DEFAULT_TASKLIST: str = "foj"
+
+#: Default ROM id whose build artifacts we tar up and ship back.
+DEFAULT_ROM_ID: str = "ntsc-final"
+
+
+# ---------------------------------------------------------------------------
+# Spec / runner types
+# ---------------------------------------------------------------------------
+
+#: Subprocess runner signature. Must accept argv as a list of strings,
+#: must respect ``cwd``, must raise on non-zero exit.
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+@dataclasses.dataclass
+class RemoteBuildSpec:
+    """Inputs to a remote N64 build invocation.
+
+    Attributes
+    ----------
+    remote
+        SSH target, e.g. ``"linuxbox"`` or ``"user@host"``.
+    remote_path
+        Absolute path on the remote where the source tree should live.
+    source
+        Local source tree (the n64 decomp working copy).
+    out_dir
+        Local directory to drop the resulting tarball into.
+    rom_id
+        Build variant id (matches ``$ROMID`` in the psake/Makefile).
+    tasklist
+        psake tasklist to run on the remote.
+    jobs
+        ``--jobs`` value forwarded to the remote ``pdt`` invocation.
+        ``None`` means "let the remote decide".
+    artifacts
+        Iterable of remote-relative globs to include in the tarball.
+        Defaults to ``("build/<rom_id>/pd.z64", "build/<rom_id>/mod/")``.
+    excludes
+        rsync excludes for the push step.
+    tag
+        Optional explicit build tag (used in the tarball name). If
+        ``None``, a UTC timestamp is generated at run time.
+    extra_ssh_opts
+        Additional argv tokens inserted after ``ssh`` (e.g.
+        ``["-o", "ControlPath=~/.ssh/cm-%r@%h:%p"]``).
+    rsync_back
+        If False, skip the artifact-pull step (useful for fire-and-
+        forget builds where the user picks up the tarball themselves).
+    """
+
+    remote: str
+    remote_path: str
+    source: Path
+    out_dir: Path
+    rom_id: str = DEFAULT_ROM_ID
+    tasklist: str = DEFAULT_TASKLIST
+    jobs: Optional[int] = None
+    artifacts: Optional[Sequence[str]] = None
+    excludes: Sequence[str] = DEFAULT_RSYNC_EXCLUDES
+    tag: Optional[str] = None
+    extra_ssh_opts: Sequence[str] = ()
+    rsync_back: bool = True
+
+    def resolved_artifacts(self) -> List[str]:
+        """Return the artifact glob list with ``rom_id`` substituted."""
+        if self.artifacts is not None:
+            return list(self.artifacts)
+        return [
+            f"build/{self.rom_id}/pd.z64",
+            f"build/{self.rom_id}/mod",
+        ]
+
+    def resolved_tag(self) -> str:
+        """Return ``tag`` or a fresh UTC timestamp tag."""
+        return self.tag or _dt.datetime.utcnow().strftime("%Y-%m-%d.%H-%M-%S")
+
+    def tarball_name(self, tag: Optional[str] = None) -> str:
+        """Return the canonical artifact tarball filename."""
+        return f"pd-n64-{self.rom_id}-{tag or self.resolved_tag()}.tgz"
+
+
+# ---------------------------------------------------------------------------
+# Pure argv builders (the testable core)
+# ---------------------------------------------------------------------------
+
+
+def _ssh_prefix(spec: RemoteBuildSpec) -> List[str]:
+    cmd: List[str] = ["ssh"]
+    cmd.extend(spec.extra_ssh_opts)
+    cmd.append(spec.remote)
+    return cmd
+
+
+def build_argv_rsync_push(spec: RemoteBuildSpec) -> List[str]:
+    """argv for: rsync local source → remote workdir."""
+    src = str(spec.source).rstrip("/") + "/"
+    dst = f"{spec.remote}:{spec.remote_path.rstrip('/')}/"
+    argv = ["rsync", "-az", "--delete"]
+    for ex in spec.excludes:
+        argv.extend(["--exclude", ex])
+    if spec.extra_ssh_opts:
+        argv.extend(["-e", "ssh " + " ".join(shlex.quote(t) for t in spec.extra_ssh_opts)])
+    argv.extend([src, dst])
+    return argv
+
+
+def build_argv_ssh_build(spec: RemoteBuildSpec) -> List[str]:
+    """argv for: ssh remote && pdt psake foj.
+
+    The remote command sequence:
+      cd <remote_path>
+      pdt psake --tasklist <tasklist> [--jobs N]
+
+    We let the remote's ``pdt`` discover its own root; we only set CWD.
+    """
+    pdt_cmd = ["pdt", "psake", "--tasklist", spec.tasklist]
+    if spec.jobs is not None:
+        pdt_cmd.extend(["--jobs", str(spec.jobs)])
+    remote_sh = f"set -euo pipefail; cd {shlex.quote(spec.remote_path)} && " + \
+        " ".join(shlex.quote(t) for t in pdt_cmd)
+    return _ssh_prefix(spec) + [remote_sh]
+
+
+def build_argv_ssh_archive(spec: RemoteBuildSpec, tag: str) -> List[str]:
+    """argv for: ssh remote && tar czf /tmp/<tarball> <artifacts>.
+
+    The tar command is run with ``-C <remote_path>`` so the artifact
+    paths inside the tarball are relative to the source root.
+    """
+    tarball = f"/tmp/{spec.tarball_name(tag)}"
+    artifacts = spec.resolved_artifacts()
+    tar_argv = ["tar", "czf", tarball, "-C", spec.remote_path] + list(artifacts)
+    remote_sh = " ".join(shlex.quote(t) for t in tar_argv) + f" && echo {shlex.quote(tarball)}"
+    return _ssh_prefix(spec) + [remote_sh]
+
+
+def build_argv_rsync_pull(spec: RemoteBuildSpec, tag: str) -> List[str]:
+    """argv for: rsync remote tarball → local out_dir."""
+    tarball = spec.tarball_name(tag)
+    src = f"{spec.remote}:/tmp/{tarball}"
+    dst = str(spec.out_dir).rstrip("/") + "/"
+    argv = ["rsync", "-az", src, dst]
+    if spec.extra_ssh_opts:
+        argv.extend(["-e", "ssh " + " ".join(shlex.quote(t) for t in spec.extra_ssh_opts)])
+    return argv
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _default_runner(argv: Sequence[str], **kw) -> subprocess.CompletedProcess:
+    """The default subprocess runner. Streams output, raises on failure."""
+    return subprocess.run(list(argv), check=True, **kw)
+
+
+@dataclasses.dataclass
+class RemoteBuildResult:
+    """Outcome of a successful :meth:`RemoteBuilder.run`."""
+
+    tag: str
+    tarball_path: Path
+    steps: List[List[str]]
+
+
+class RemoteBuilder:
+    """Orchestrates a remote N64 build cycle.
+
+    Parameters
+    ----------
+    spec
+        The :class:`RemoteBuildSpec` to execute.
+    runner
+        Callable taking an argv list. Must raise on non-zero exit.
+        Defaults to ``subprocess.run(..., check=True)``.
+    mkdir
+        Callable taking a :class:`Path` to create the local output dir.
+        Defaults to ``Path.mkdir(parents=True, exist_ok=True)``.
+    log
+        Optional logger callable taking a single string.
+    """
+
+    def __init__(
+        self,
+        spec: RemoteBuildSpec,
+        runner: Optional[Runner] = None,
+        mkdir: Optional[Callable[[Path], None]] = None,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.spec = spec
+        self._runner: Runner = runner or _default_runner
+        self._mkdir = mkdir or (lambda p: p.mkdir(parents=True, exist_ok=True))
+        self._log = log or (lambda msg: print(msg))
+
+    # ---- step methods (each returns its argv) -----------------------------
+
+    def step_push(self) -> List[str]:
+        argv = build_argv_rsync_push(self.spec)
+        self._log("[push] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
+    def step_build(self) -> List[str]:
+        argv = build_argv_ssh_build(self.spec)
+        self._log("[build] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
+    def step_archive(self, tag: str) -> List[str]:
+        argv = build_argv_ssh_archive(self.spec, tag)
+        self._log("[archive] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
+    def step_pull(self, tag: str) -> List[str]:
+        argv = build_argv_rsync_pull(self.spec, tag)
+        self._log("[pull] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
+    # ---- orchestration ----------------------------------------------------
+
+    def run(self) -> RemoteBuildResult:
+        spec = self.spec
+        if not spec.source.is_dir():
+            raise FileNotFoundError(f"source dir not found: {spec.source}")
+        self._mkdir(spec.out_dir)
+
+        tag = spec.resolved_tag()
+        steps: List[List[str]] = []
+        steps.append(self.step_push())
+        steps.append(self.step_build())
+        steps.append(self.step_archive(tag))
+        if spec.rsync_back:
+            steps.append(self.step_pull(tag))
+
+        tarball_path = spec.out_dir / spec.tarball_name(tag)
+        return RemoteBuildResult(tag=tag, tarball_path=tarball_path, steps=steps)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser():
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="pdt build-n64-remote",
+        description="Build the N64 PD ROM on a remote Linux box and "
+                    "fetch the resulting tarball.",
+    )
+    p.add_argument("--remote",
+                   help="ssh target, e.g. user@linuxbox (required unless "
+                        "supplied by .pdt.toml [remote-build])")
+    p.add_argument("--remote-path",
+                   help="absolute path on the remote to rsync the source into "
+                        "(required unless supplied by .pdt.toml [remote-build])")
+    p.add_argument("--source", default=os.getcwd(),
+                   help="local source tree (default: cwd)")
+    p.add_argument("--out", default=os.path.join(os.getcwd(), "out"),
+                   dest="out_dir",
+                   help="local dir to drop the tarball into (default: ./out)")
+    p.add_argument("--rom-id", default=DEFAULT_ROM_ID,
+                   help=f"ROM variant (default: {DEFAULT_ROM_ID})")
+    p.add_argument("--tasklist", default=DEFAULT_TASKLIST,
+                   help=f"psake tasklist (default: {DEFAULT_TASKLIST})")
+    p.add_argument("--jobs", type=int, default=None,
+                   help="forward --jobs to remote pdt (default: remote decides)")
+    p.add_argument("--no-rsync-back", action="store_true",
+                   help="skip the final pull; tarball stays on the remote")
+    p.add_argument("--tag", default=None,
+                   help="explicit build tag (default: UTC timestamp)")
+    p.add_argument("--ssh-opt", action="append", default=[],
+                   help="extra ssh option, repeatable (e.g. -o ControlPath=...)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print argv lists without executing")
+    return p
+
+
+def cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if not args.remote or not args.remote_path:
+        print("error: --remote and --remote-path are required (or set them "
+              "in .pdt.toml under [remote-build])", file=__import__("sys").stderr)
+        return 2
+    spec = RemoteBuildSpec(
+        remote=args.remote,
+        remote_path=args.remote_path,
+        source=Path(args.source).expanduser().resolve(),
+        out_dir=Path(args.out_dir).expanduser().resolve(),
+        rom_id=args.rom_id,
+        tasklist=args.tasklist,
+        jobs=args.jobs,
+        tag=args.tag,
+        extra_ssh_opts=tuple(args.ssh_opt),
+        rsync_back=not args.no_rsync_back,
+    )
+
+    if args.dry_run:
+        # Print argv for every step without running anything. Use a
+        # fixed tag so the output is reproducible.
+        tag = spec.resolved_tag()
+        for argv_step in (
+            build_argv_rsync_push(spec),
+            build_argv_ssh_build(spec),
+            build_argv_ssh_archive(spec, tag),
+            *( [build_argv_rsync_pull(spec, tag)] if spec.rsync_back else [] ),
+        ):
+            print(" ".join(shlex.quote(a) for a in argv_step))
+        return 0
+
+    builder = RemoteBuilder(spec)
+    result = builder.run()
+    print(f"OK tag={result.tag} tarball={result.tarball_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

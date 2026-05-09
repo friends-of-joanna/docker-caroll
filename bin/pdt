@@ -19,7 +19,11 @@ except ImportError:
     Image = None
 
 logging.basicConfig(
-    level=logging.DEBUG,
+    # Default to WARNING so the host-env JSON dump and other diagnostic
+    # spew stays out of the way. Use `pdt -v` (or PDT_LOG_LEVEL=DEBUG) to
+    # turn it back on. All log records go to stderr so stdout remains a
+    # clean artifact for piping.
+    level=os.environ.get("PDT_LOG_LEVEL", "WARNING"),
     handlers=[logging.StreamHandler(sys.stderr)]
 )
 
@@ -29,7 +33,7 @@ parser.add_argument(
     'command',
     type=str,
     default='bash',
-    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, build-mod-filetable, tex2png, png2tex, tex-scan, text, psake, bash'
+    help='pd buildtools command to run. Available commands: build-port, rom, gendat, genjson, merge-filetables, build-mod-filetable, tex2png, png2tex, tex-scan, text, build-n64-remote, psake, bash'
 )
 
 parser.add_argument('args', nargs=argparse.REMAINDER, help="Arguments for the command")
@@ -47,6 +51,12 @@ parser.add_argument("--i386", action="store_true", help="use i386 architecture")
 
 # add --debug
 parser.add_argument("--debug", action="store_true", help="use debug build")
+
+# verbosity
+parser.add_argument("-v", "--verbose", action="count", default=0,
+                    help="increase logging verbosity (-v: INFO, -vv: DEBUG)")
+parser.add_argument("-q", "--quiet", action="store_true",
+                    help="silence non-error logging (overrides -v)")
 
 def get_pdroot(path: Path = os.getcwd()) -> Path:
     """
@@ -83,6 +93,14 @@ parser.add_argument(
 
 argparseargs = parser.parse_args()
 
+# Apply verbosity overrides as soon as we know them.
+if argparseargs.quiet:
+    logging.getLogger().setLevel(logging.ERROR)
+elif argparseargs.verbose >= 2:
+    logging.getLogger().setLevel(logging.DEBUG)
+elif argparseargs.verbose >= 1:
+    logging.getLogger().setLevel(logging.INFO)
+
 # Save original cwd before PD chdir (used by commands that take workspace paths)
 _original_cwd = os.getcwd()
 
@@ -111,9 +129,16 @@ elif 'PD' in os.environ:
   # Change to the project directory if PD is set
   os.chdir(Path(os.environ['PD']).expanduser().resolve())
 else:
-  detected_root = get_pdroot(os.getcwd())
-  os.environ['PD'] = str(detected_root)
-  argparseargs.root = str(detected_root)
+  # Best-effort: try to find a PD project by walking upward. Failure is
+  # non-fatal — pure-python commands (build-n64-remote, fdiff, gendat,
+  # tex-scan) work fine without a PD root, and container-backed
+  # commands will raise a clearer error later via require_container_manager().
+  try:
+    detected_root = get_pdroot(os.getcwd())
+    os.environ['PD'] = str(detected_root)
+    argparseargs.root = str(detected_root)
+  except Exception:
+    logging.info("pdt: not inside a PD project; PD env var left unset.")
 
 if argparseargs.tasklist:
   argparseargs.tasklist = [p for p in argparseargs.tasklist.split(",")]
@@ -137,7 +162,142 @@ def get_best_container_manager():
 
 container_manager = get_env("PD_CONTAINER_MANAGER", get_best_container_manager())
 
-assert container_manager, "OCI container manager neither declared nor detected."
+# ---------------------------------------------------------------------------
+# Project-local config (.pdt.toml / .pdt.json)
+# ---------------------------------------------------------------------------
+#
+# If a config file is found by walking up from cwd (and falling back to
+# ~/.config/pdt.toml), its [env] table is merged into os.environ as
+# defaults. Real environment variables always win — the file just fills
+# in the gaps. This lets a project tree carry its own PD/PDTOOLS/
+# GEPD_TARGET/etc. without forcing every dev to maintain shell exports.
+
+_CONFIG_FILENAMES = (".pdt.toml", ".pdt.json")
+
+
+def _find_project_config(start=None):
+    """Walk up from ``start`` (default: cwd) looking for a config file.
+
+    Returns the first matching :class:`Path`, or ``None``.
+    """
+    p = Path(start or os.getcwd()).expanduser().resolve()
+    seen_root = False
+    while True:
+        for name in _CONFIG_FILENAMES:
+            cand = p / name
+            if cand.is_file():
+                return cand
+        if seen_root:
+            break
+        if p.parent == p:
+            seen_root = True
+        p = p.parent
+    user_cfg = Path("~/.config/pdt.toml").expanduser()
+    if user_cfg.is_file():
+        return user_cfg
+    return None
+
+
+def _load_config_file(path):
+    """Load and return the parsed config (dict), or ``{}`` on failure."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as e:
+        logging.warning("pdt: could not read config %s: %s", path, e)
+        return {}
+    suffix = Path(path).suffix.lower()
+    if suffix == ".json":
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            logging.warning("pdt: invalid JSON in %s: %s", path, e)
+            return {}
+    # default: TOML
+    try:
+        import tomllib  # py 3.11+
+    except ImportError:  # pragma: no cover - py3.10
+        try:
+            import tomli as tomllib  # type: ignore
+        except ImportError:
+            logging.warning(
+                "pdt: %s is TOML but neither tomllib nor tomli is available; "
+                "falling back to no-op. Use a .pdt.json file instead.", path)
+            return {}
+    try:
+        return tomllib.loads(text)
+    except Exception as e:  # tomllib.TOMLDecodeError
+        logging.warning("pdt: invalid TOML in %s: %s", path, e)
+        return {}
+
+
+def apply_project_config(start=None):
+    """Find and apply a project config file. Idempotent.
+
+    The ``[env]`` table (or top-level ``env`` key in JSON) is merged into
+    ``os.environ`` as a *fallback*: real env vars are never overwritten.
+    Returns the path that was loaded, or ``None``.
+    """
+    cfg_path = _find_project_config(start)
+    if cfg_path is None:
+        return None
+    cfg = _load_config_file(cfg_path)
+    env_table = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(env_table, dict):
+        applied = []
+        for k, v in env_table.items():
+            if not isinstance(k, str):
+                continue
+            if k in os.environ:
+                continue  # env wins
+            os.environ[k] = str(v)
+            applied.append(k)
+        if applied:
+            logging.info("pdt: loaded env defaults from %s: %s",
+                         cfg_path, ", ".join(sorted(applied)))
+    # Stash the parsed config so commands (e.g. build-n64-remote) can
+    # consume their own sections without re-reading the file.
+    global _project_config, _project_config_path
+    _project_config = cfg if isinstance(cfg, dict) else {}
+    _project_config_path = cfg_path
+    return cfg_path
+
+
+def get_project_config():
+    """Return the parsed project config dict (possibly empty)."""
+    return _project_config
+
+
+def get_project_config_path():
+    return _project_config_path
+
+
+_project_config = {}
+_project_config_path = None
+
+# Load the config before PDEnv (or any leylinelib import) has a chance
+# to look at os.environ.
+apply_project_config()
+
+
+# Container manager is only required for commands that actually run a
+# container (psake, build-port, bash). Pure-python commands like
+# build-n64-remote, fdiff, gendat, etc. do not need it. We warn at
+# import time and only hard-fail at the call site that needs it.
+if not container_manager:
+    # Re-resolve in case the config file set PD_CONTAINER_MANAGER.
+    container_manager = get_env("PD_CONTAINER_MANAGER", get_best_container_manager())
+if not container_manager:
+    logging.warning(
+        "No OCI container manager (podman/docker) found. "
+        "Container-backed commands (psake, build-port, bash) will fail; "
+        "pure-python commands will still work.")
+
+
+def require_container_manager():
+    if not container_manager:
+        raise RuntimeError(
+            "OCI container manager (podman or docker) not found on PATH. "
+            "Set PD_CONTAINER_MANAGER explicitly, or install one.")
 
 
 args = {}
@@ -179,12 +339,21 @@ class PDEnv:
         # Paths used in the environment.
         # PD_BASEDIR / PD_MODDIR / PDDEST must be set explicitly by the
         # caller (or via --basedir / --moddir CLI args). No autodetection.
+        # Other paths fall back to in-tree defaults so that running pdt
+        # without a fully-configured shell still works for pure-python
+        # commands.
         pd_basedir = get_env('PD_BASEDIR')
         pd_moddir = get_env('PD_MODDIR', os.path.join(_original_cwd, 'mods'))
         pddest = get_env('PDDEST', pd_basedir or os.path.join(_original_cwd, 'dist'))
+        pd_path = get_env('PD') or _original_cwd
+        pdtools_path = get_env('PDTOOLS') or str(Path(__file__).parents[1] / "share" / "pdtools")
+        for var, val in (("PD", get_env('PD')), ("PDTOOLS", get_env('PDTOOLS'))):
+            if not val:
+                logging.info("pdt: %s not set; using fallback (%s).",
+                             var, pd_path if var == "PD" else pdtools_path)
         self._pd_env_paths = {
-            'PD': get_env('PD'),
-            'PDTOOLS': get_env('PDTOOLS'),
+            'PD': pd_path,
+            'PDTOOLS': pdtools_path,
             'PD_MODDIR': pd_moddir,
             'PDPSAKE': get_env('PDPSAKE', f"{Path(__file__).parents[1].resolve()}/scripts/psake"),
             'PDPYTHON': get_env('PDPYTHON', f"{Path(__file__).parents[0].resolve()}"),
@@ -222,14 +391,32 @@ class PDEnv:
     def get_pd_mount(self, k):
         return self._pd_mounts[self._pd_env_paths[k]]
 
-pd_env = PDEnv()
 
-# First, we collect or set these build-related environment variables from the host environment
-pd_env_vars = pd_env._pd_env_vars
-# location of path-likes on host system
-pd_env_paths = pd_env._pd_env_paths
-# resolve mounts to pass to ephemeral container for build
-pd_mounts = pd_env._pd_mounts
+# PDEnv is constructed lazily because its setup pokes at every PD_*
+# env var. Pure-python commands (build-n64-remote, fdiff, gendat,
+# tex-scan, etc.) don't need any of that, and we don't want to make
+# them fail or noisy on a host that hasn't set up the full container
+# environment.
+_pd_env_singleton = None
+
+
+def get_pd_env():
+    global _pd_env_singleton, pd_env, pd_env_vars, pd_env_paths, pd_mounts
+    if _pd_env_singleton is None:
+        _pd_env_singleton = PDEnv()
+        pd_env = _pd_env_singleton
+        pd_env_vars = pd_env._pd_env_vars
+        pd_env_paths = pd_env._pd_env_paths
+        pd_mounts = pd_env._pd_mounts
+    return _pd_env_singleton
+
+
+# Stubs so existing globals stay importable; populated on first
+# get_pd_env() call.
+pd_env = None
+pd_env_vars = {}
+pd_env_paths = {}
+pd_mounts = {}
 
 
 def print_host_env():
@@ -444,6 +631,8 @@ def pd_cli(
     '''
     cli dispatcher
     '''
+    require_container_manager()
+    get_pd_env()
     # start container
     container_id = create_docker_caroll(**params)
 
@@ -488,6 +677,7 @@ def pd_cli(
 
 def cmd_rom(**kwargs):
     # Intercept tex-scan subcommand before delegating to leylinelib
+    get_pd_env()
     args = kwargs.get('args', [])
     if args and args[0] == 'tex-scan':
         kwargs_sub = dict(kwargs)
@@ -547,6 +737,8 @@ def cmd_rom(**kwargs):
 
 
 def cmd_build_port(**kwargs):
+  get_pd_env()
+  require_container_manager()
   # Check for flags in args (if passed after command)
   args = kwargs.get('args', [])
   if '--clean' in args:
@@ -2725,6 +2917,49 @@ def cmd_build_mod_filetable(**kwargs):
           f"({len(out_files)} entries, {len(rom_tex_map_pairs)} texMap, {len(rom_sources)} romSources)")
 
 
+def cmd_build_n64_remote(**kwargs):
+    """Dispatch to the standalone remote-N64-build orchestrator.
+
+    Implementation lives in lib/packages/python/pd_remote_build.py so
+    it can be unit-tested without dragging in the rest of pdt.
+
+    Reads default values from the ``[remote-build]`` table of the
+    project config file (if any), so a checked-in ``.pdt.toml`` can
+    encode the team's linuxbox host without forcing every invocation
+    to pass --remote/--remote-path.
+    """
+    lib_path = str(Path(__file__).parents[1] / "lib" / "packages" / "python")
+    if lib_path not in sys.path:
+        sys.path.insert(0, lib_path)
+    from pd_remote_build import cli_main
+
+    args = list(kwargs.get('args', []) or [])
+    cfg_section = (get_project_config() or {}).get("remote-build") or {}
+    if isinstance(cfg_section, dict):
+        # For each known flag, if the user didn't pass it on the CLI,
+        # synthesize one from the config. Booleans use their flag form.
+        flag_map = {
+            "remote": "--remote",
+            "remote_path": "--remote-path",
+            "source": "--source",
+            "out": "--out",
+            "rom_id": "--rom-id",
+            "tasklist": "--tasklist",
+            "jobs": "--jobs",
+            "tag": "--tag",
+        }
+        for key, flag in flag_map.items():
+            if flag in args or any(a.startswith(flag + "=") for a in args):
+                continue
+            if key in cfg_section and cfg_section[key] not in (None, ""):
+                args.extend([flag, str(cfg_section[key])])
+        if cfg_section.get("no_rsync_back") and "--no-rsync-back" not in args:
+            args.append("--no-rsync-back")
+        for opt in cfg_section.get("ssh_opts", []) or []:
+            args.extend(["--ssh-opt", str(opt)])
+    sys.exit(cli_main(args))
+
+
 commands = {
   'build-port' : cmd_build_port,
   'rom': cmd_rom,
@@ -2736,6 +2971,7 @@ commands = {
     'png2tex': cmd_png2tex,
     'tex-scan': cmd_rom_tex_scan,
     'text': cmd_text_manager,
+    'build-n64-remote': cmd_build_n64_remote,
 }
 
 if __name__ == "__main__":
@@ -2756,5 +2992,5 @@ if __name__ == "__main__":
         logging.error(f"Failed to parse cli args: {ex}")
         raise
       pd_cli(command=command, params=args)
-      print(args)
+      logging.debug("final args: %s", args)
       print_host_env()
