@@ -5,6 +5,13 @@ Based on the original pd-extract tool from the n64 branch
 
 Provides comprehensive ROM file extraction with proper file table parsing,
 compression handling, and file categorization for any Perfect Dark ROM variant.
+
+Attribution
+-----------
+Derived from Ryan Dwyer's pd-extract scripts (perfect-dark decomp
+tooling). The segment-offset table, file-table parsing, and per-ROM-
+variant handling are direct ports of his work; bugs in this port are
+ours, not his.
 """
 
 import sys

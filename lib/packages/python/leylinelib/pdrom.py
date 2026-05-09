@@ -10,6 +10,12 @@ Combines functionality from:
 - rom_explorer.py (interactive exploration)
 - rompath.py (pathlib interface)
 
+Attribution
+-----------
+The ROM extraction/listing/exploration backends bundled here are
+derived from Ryan Dwyer's pd-extract scripts (perfect-dark decomp
+tooling). The unified CLI wrapper is our own.
+
 Usage:
     # List ROM segments (ls-style)
     python pdrom.py list

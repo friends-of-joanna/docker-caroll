@@ -676,6 +676,12 @@ def pd_cli(
 
 
 def cmd_rom(**kwargs):
+    # Dispatches to leylinelib.pdrom (a Ryan Dwyer-derived ROM driver:
+    # filetable parsing, segment offsets, file extraction, and the
+    # pathlib-style ROMPath wrapper). The tex-scan path below feeds
+    # the same ROM-parsing primitives. See
+    # lib/packages/python/leylinelib/{pd_rom_driver,rompath,pdrom}.py
+    # for the full attribution.
     # Intercept tex-scan subcommand before delegating to leylinelib
     get_pd_env()
     args = kwargs.get('args', [])
@@ -780,6 +786,33 @@ def cmd_build_port(**kwargs):
     f'-j{kwargs["jobs"]}',
   ]
   subprocess.check_call(buildcmd, cwd=Path(kwargs['root']).expanduser().resolve())
+
+# ============================================================
+# Perfect Dark texture pipeline (tex2png / png2tex / tex-scan)
+# ============================================================
+#
+# Attribution
+# -----------
+# The texture decoder/encoder below (TEXFORMAT_* constants, channel
+# unswizzling, CI/zlib palette handling, the per-format encode/decode
+# branches in `_encode_non_ci`, `_encode_ci`, `tex_encode`, and the
+# pixel-format unpackers feeding `cmd_tex2png`) is a Python port of
+# Raphael "Raf" Pinochet's PNG <-> N64 texture loader work in the
+# perfect-dark PC port (`port/src/contrib/png_loader.*` and the
+# `texture_*` helpers it grew out of). Format tables, swizzle order,
+# and the CI compression layout match Raf's reference code.
+#
+# The ROM-side texture extractor below (`_locate_tlist_by_signature`,
+# `_extract_textures_from_rom`, and the `cmd_rom_tex_scan` driver) is
+# derived from Ryan Dwyer's standalone texture-extractor scripts
+# distributed with the perfect-dark decomp tooling. The textureslist
+# walking strategy, the copyright-anchored seek heuristic, and the
+# texdata-offset table for the supported ROM variants come straight
+# from Ryan's scripts; the format-signature fallback (used to recover
+# heavily-modded ROMs like GE-X / AIO where the copyright anchor is
+# missing) is the only material change we layered on top.
+#
+# Bugs in this port are ours, not theirs.
 
 # Tex2Png Logic
 TEXFORMAT_RGBA32     = 0x00
@@ -1416,6 +1449,8 @@ def cmd_tex2png(**kwargs):
 
 # ============================================================
 # Texture encoding: PNG → binary .bin
+# (Port of Raf's PNG ↔ N64 texture loader; see attribution at top
+# of the texture pipeline section.)
 # ============================================================
 
 import collections as _collections
@@ -1668,6 +1703,8 @@ def cmd_png2tex(**kwargs):
 
 # ============================================================
 # ROM texture extraction: ROM → PNGs
+# (Derived from Ryan Dwyer's texture-extractor scripts; see
+# attribution at top of the texture pipeline section.)
 # ============================================================
 
 def _locate_tlist_by_signature(rom):

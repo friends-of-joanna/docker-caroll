@@ -4,6 +4,12 @@ ROM Path - A pathlib.Path-like interface for navigating patched ROM files
 
 Provides filesystem-like access to ROM contents with xdelta patch support,
 specifically designed for Perfect Dark but extensible to other ROM formats.
+
+Attribution
+-----------
+The ROM file-table walking and Perfect Dark-specific path semantics
+are derived from Ryan Dwyer's pd-extract scripts (perfect-dark decomp
+tooling). The pathlib facade is our addition.
 """
 
 import os
