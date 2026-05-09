@@ -275,8 +275,10 @@ _project_config = {}
 _project_config_path = None
 
 # Load the config before PDEnv (or any leylinelib import) has a chance
-# to look at os.environ.
-apply_project_config()
+# to look at os.environ. Search from the *original* cwd (i.e. where the
+# user invoked pdt), not from $PD — the user's worktree may differ from
+# $PD (e.g. /Users/.../perfect-dark-foj-n64 vs $PD=/Users/.../perfect-dark).
+apply_project_config(_original_cwd)
 
 
 # Container manager is only required for commands that actually run a
@@ -2994,6 +2996,11 @@ def cmd_build_n64_remote(**kwargs):
             args.append("--no-rsync-back")
         for opt in cfg_section.get("ssh_opts", []) or []:
             args.extend(["--ssh-opt", str(opt)])
+    # Default --source to the user's original cwd (pdt chdir's to $PD
+    # at startup, but for remote builds we want to rsync the worktree
+    # the user actually invoked pdt from).
+    if "--source" not in args and not any(a.startswith("--source=") for a in args):
+        args.extend(["--source", _original_cwd])
     sys.exit(cli_main(args))
 
 

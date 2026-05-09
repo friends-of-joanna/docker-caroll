@@ -57,6 +57,12 @@ DEFAULT_RSYNC_EXCLUDES: tuple[str, ...] = (
     "*.o",
     "*.pyc",
     ".DS_Store",
+    # Per-host project config: each side carries its own paths
+    # (mac uses /Users/..., linuxbox uses /home/catherine/...). Without
+    # this exclude, --delete clobbers the remote's config and the
+    # subsequent psake run tries to bind-mount mac-only paths.
+    ".pdt.toml",
+    ".pdt.json",
 )
 
 #: Default psake tasklist used to produce a foj N64 build with mod assets.
@@ -155,10 +161,20 @@ def _ssh_prefix(spec: RemoteBuildSpec) -> List[str]:
     return cmd
 
 
+def build_argv_ssh_mkdir(spec: RemoteBuildSpec) -> List[str]:
+    """argv for: ssh remote 'mkdir -p <remote_path>'.
+
+    Run before the rsync push so a fresh remote box doesn't fail with
+    "No such file or directory".
+    """
+    remote_sh = f"mkdir -p {shlex.quote(spec.remote_path)}"
+    return _ssh_prefix(spec) + [remote_sh]
+
+
 def build_argv_rsync_push(spec: RemoteBuildSpec) -> List[str]:
     """argv for: rsync local source → remote workdir."""
     src = str(spec.source).rstrip("/") + "/"
-    dst = f"{spec.remote}:{spec.remote_path.rstrip('/')}/"
+    dst = f"{spec.remote}:{spec.remote_path.rstrip('/')}"
     argv = ["rsync", "-az", "--delete"]
     for ex in spec.excludes:
         argv.extend(["--exclude", ex])
@@ -259,6 +275,12 @@ class RemoteBuilder:
 
     # ---- step methods (each returns its argv) -----------------------------
 
+    def step_mkdir(self) -> List[str]:
+        argv = build_argv_ssh_mkdir(self.spec)
+        self._log("[mkdir] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
     def step_push(self) -> List[str]:
         argv = build_argv_rsync_push(self.spec)
         self._log("[push] " + " ".join(shlex.quote(a) for a in argv))
@@ -293,6 +315,7 @@ class RemoteBuilder:
 
         tag = spec.resolved_tag()
         steps: List[List[str]] = []
+        steps.append(self.step_mkdir())
         steps.append(self.step_push())
         steps.append(self.step_build())
         steps.append(self.step_archive(tag))
@@ -367,6 +390,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         # fixed tag so the output is reproducible.
         tag = spec.resolved_tag()
         for argv_step in (
+            build_argv_ssh_mkdir(spec),
             build_argv_rsync_push(spec),
             build_argv_ssh_build(spec),
             build_argv_ssh_archive(spec, tag),

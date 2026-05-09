@@ -87,11 +87,12 @@ class ArgvBuilderTests(unittest.TestCase):
             self.assertIn(ex, argv,
                           f"rsync push missing default exclude: {ex}")
         # Source must end with a trailing slash (rsync convention) and
-        # destination must be HOST:PATH/.
+        # destination must be HOST:PATH (no trailing slash so the parent
+        # mkdir-p target matches and rsync doesn't create a nested dir).
         self.assertEqual(argv[-2], str(spec.source).rstrip("/") + "/")
         self.assertEqual(
             argv[-1],
-            f"linuxbox:{spec.remote_path}/",
+            f"linuxbox:{spec.remote_path}",
         )
 
     def test_rsync_push_propagates_extra_ssh_opts_via_dash_e(self):
@@ -185,11 +186,13 @@ class RemoteBuilderTests(unittest.TestCase):
         builder = prb.RemoteBuilder(spec, runner=runner, log=lambda _msg: None)
         result = builder.run()
 
-        self.assertEqual(len(runner.calls), 4)
-        self.assertEqual(runner.calls[0][0], "rsync")  # push
-        self.assertEqual(runner.calls[1][0], "ssh")    # build
-        self.assertEqual(runner.calls[2][0], "ssh")    # archive
-        self.assertEqual(runner.calls[3][0], "rsync")  # pull
+        self.assertEqual(len(runner.calls), 5)
+        self.assertEqual(runner.calls[0][0], "ssh")    # mkdir
+        self.assertIn("mkdir -p", runner.calls[0][-1])
+        self.assertEqual(runner.calls[1][0], "rsync")  # push
+        self.assertEqual(runner.calls[2][0], "ssh")    # build
+        self.assertEqual(runner.calls[3][0], "ssh")    # archive
+        self.assertEqual(runner.calls[4][0], "rsync")  # pull
         self.assertEqual(result.tag, spec.tag)
         self.assertEqual(
             result.tarball_path,
@@ -201,7 +204,7 @@ class RemoteBuilderTests(unittest.TestCase):
         runner = RecordingRunner()
         builder = prb.RemoteBuilder(spec, runner=runner, log=lambda _msg: None)
         builder.run()
-        self.assertEqual(len(runner.calls), 3)
+        self.assertEqual(len(runner.calls), 4)
         # No second rsync (which would be the pull).
         rsync_calls = [c for c in runner.calls if c[0] == "rsync"]
         self.assertEqual(len(rsync_calls), 1)
@@ -228,10 +231,10 @@ class RemoteBuilderTests(unittest.TestCase):
         import subprocess
         with self.assertRaises(subprocess.CalledProcessError):
             prb.RemoteBuilder(spec, runner=runner, log=lambda _msg: None).run()
-        # Push happened, then the first ssh call failed → no archive/pull.
-        self.assertEqual(runner.calls[0][0], "rsync")
-        self.assertEqual(runner.calls[1][0], "ssh")
-        self.assertEqual(len(runner.calls), 2)
+        # First ssh call (mkdir) failed → nothing else ran.
+        self.assertEqual(runner.calls[0][0], "ssh")
+        self.assertIn("mkdir -p", runner.calls[0][-1])
+        self.assertEqual(len(runner.calls), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -271,16 +274,18 @@ class CliDryRunTests(unittest.TestCase):
     def test_dry_run_emits_four_steps_by_default(self):
         out = self._run_dry()
         lines = [ln for ln in out.splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 4)
-        self.assertTrue(lines[0].startswith("rsync"))
-        self.assertTrue(lines[1].startswith("ssh"))
-        self.assertTrue(lines[2].startswith("ssh"))
-        self.assertTrue(lines[3].startswith("rsync"))
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[0].startswith("ssh"))    # mkdir
+        self.assertIn("mkdir -p", lines[0])
+        self.assertTrue(lines[1].startswith("rsync"))  # push
+        self.assertTrue(lines[2].startswith("ssh"))    # build
+        self.assertTrue(lines[3].startswith("ssh"))    # archive
+        self.assertTrue(lines[4].startswith("rsync"))  # pull
 
     def test_dry_run_emits_three_steps_with_no_rsync_back(self):
         out = self._run_dry("--no-rsync-back")
         lines = [ln for ln in out.splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 4)
 
     def test_dry_run_includes_tag_in_tarball(self):
         out = self._run_dry()
