@@ -131,6 +131,23 @@ class ArgvBuilderTests(unittest.TestCase):
         argv = prb.build_argv_ssh_build(spec)
         self.assertNotIn("--jobs", argv[-1])
 
+    def test_ssh_build_copies_remote_config_when_set(self):
+        spec = _make_spec(self.tmp, remote_config="~/.config/pdt.toml")
+        argv = prb.build_argv_ssh_build(spec)
+        remote_sh = argv[-1]
+        # cp must run before pdt psake.
+        cp_idx = remote_sh.find("cp -f")
+        psake_idx = remote_sh.find("pdt psake")
+        self.assertGreater(cp_idx, 0)
+        self.assertGreater(psake_idx, cp_idx)
+        self.assertIn("~/.config/pdt.toml", remote_sh)
+        self.assertIn("/home/kara/build/foj-n64/.pdt.toml", remote_sh)
+
+    def test_ssh_build_omits_cp_when_remote_config_unset(self):
+        spec = _make_spec(self.tmp, remote_config=None)
+        argv = prb.build_argv_ssh_build(spec)
+        self.assertNotIn("cp -f", argv[-1])
+
     def test_ssh_archive_tars_default_artifacts(self):
         spec = _make_spec(self.tmp)
         argv = prb.build_argv_ssh_archive(spec, "TAG1")

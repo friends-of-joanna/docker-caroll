@@ -116,6 +116,13 @@ class RemoteBuildSpec:
     rsync_back
         If False, skip the artifact-pull step (useful for fire-and-
         forget builds where the user picks up the tarball themselves).
+    remote_config
+        Optional path *on the remote* to a ``.pdt.toml`` (or ``.json``).
+        If set, the build step copies this file into
+        ``<remote_path>/.pdt.toml`` before invoking ``pdt psake`` so the
+        remote build picks up host-appropriate paths (e.g. linuxbox
+        ``/home/catherine/...`` instead of the mac ``/Users/kara/...``).
+        Typical value: ``"~/.config/pdt.toml"``.
     """
 
     remote: str
@@ -130,6 +137,7 @@ class RemoteBuildSpec:
     tag: Optional[str] = None
     extra_ssh_opts: Sequence[str] = ()
     rsync_back: bool = True
+    remote_config: Optional[str] = None
 
     def resolved_artifacts(self) -> List[str]:
         """Return the artifact glob list with ``rom_id`` substituted."""
@@ -196,8 +204,24 @@ def build_argv_ssh_build(spec: RemoteBuildSpec) -> List[str]:
     pdt_cmd = ["pdt", "psake", "--tasklist", spec.tasklist]
     if spec.jobs is not None:
         pdt_cmd.extend(["--jobs", str(spec.jobs)])
-    remote_sh = f"set -euo pipefail; cd {shlex.quote(spec.remote_path)} && " + \
-        " ".join(shlex.quote(t) for t in pdt_cmd)
+    pieces = [f"cd {shlex.quote(spec.remote_path)}"]
+    if spec.remote_config:
+        # Copy the host-appropriate config into the worktree so pdt's
+        # config-walk picks it up. Use `cp -f` (not symlink) so the
+        # file is a real .pdt.toml even on hosts where ln might fail.
+        # If the value starts with ``~/`` we leave it unquoted so the
+        # remote shell expands the tilde (shlex.quote would single-
+        # quote it, which prevents tilde expansion).
+        if spec.remote_config.startswith("~/") or spec.remote_config == "~":
+            src_cfg = spec.remote_config
+        else:
+            src_cfg = shlex.quote(spec.remote_config)
+        pieces.append(
+            f"cp -f {src_cfg} "
+            f"{shlex.quote(spec.remote_path.rstrip('/') + '/.pdt.toml')}"
+        )
+    pieces.append(" ".join(shlex.quote(t) for t in pdt_cmd))
+    remote_sh = "set -euo pipefail; " + " && ".join(pieces)
     return _ssh_prefix(spec) + [remote_sh]
 
 
@@ -361,6 +385,11 @@ def build_arg_parser():
                    help="explicit build tag (default: UTC timestamp)")
     p.add_argument("--ssh-opt", action="append", default=[],
                    help="extra ssh option, repeatable (e.g. -o ControlPath=...)")
+    p.add_argument("--remote-config", default=None, dest="remote_config",
+                   help="path on the remote to a .pdt.toml/.json that should "
+                        "be copied into <remote-path>/.pdt.toml before psake "
+                        "runs (e.g. ~/.config/pdt.toml). default: leave the "
+                        "remote's existing .pdt.toml in place.")
     p.add_argument("--dry-run", action="store_true",
                    help="print argv lists without executing")
     return p
@@ -383,6 +412,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         tag=args.tag,
         extra_ssh_opts=tuple(args.ssh_opt),
         rsync_back=not args.no_rsync_back,
+        remote_config=args.remote_config,
     )
 
     if args.dry_run:

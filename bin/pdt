@@ -2986,6 +2986,7 @@ def cmd_build_n64_remote(**kwargs):
             "tasklist": "--tasklist",
             "jobs": "--jobs",
             "tag": "--tag",
+            "remote_config": "--remote-config",
         }
         for key, flag in flag_map.items():
             if flag in args or any(a.startswith(flag + "=") for a in args):
