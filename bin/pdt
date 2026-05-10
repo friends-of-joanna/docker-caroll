@@ -3030,6 +3030,53 @@ def cmd_build_n64_remote(**kwargs):
     sys.exit(cli_main(args))
 
 
+def cmd_deploy_mod(**kwargs):
+    """Deploy a built mod tarball into a local install dir.
+
+    Implementation lives in lib/packages/python/pd_deploy.py.
+
+    Reads defaults from the ``[deploy]`` table of the project config
+    file, including ``[[deploy.artifacts]]`` entries. CLI flags take
+    precedence; for `--artifact`, if the user passes any, the toml
+    artifact list is ignored entirely (no merge).
+    """
+    lib_path = str(Path(__file__).parents[1] / "lib" / "packages" / "python")
+    if lib_path not in sys.path:
+        sys.path.insert(0, lib_path)
+    from pd_deploy import cli_main
+
+    args = list(kwargs.get('args', []) or [])
+    cfg_section = (get_project_config() or {}).get("deploy") or {}
+    if isinstance(cfg_section, dict):
+        flag_map = {
+            "install_dir":  "--install-dir",
+            "source_dir":   "--source-dir",
+            "tarball":      "--from",
+            "tarball_glob": "--tarball-glob",
+        }
+        for key, flag in flag_map.items():
+            if flag in args or any(a.startswith(flag + "=") for a in args):
+                continue
+            if key in cfg_section and cfg_section[key] not in (None, ""):
+                args.extend([flag, str(cfg_section[key])])
+        if cfg_section.get("clean") and "--clean" not in args:
+            args.append("--clean")
+        # Only inject artifact entries from toml if the CLI didn't pass any.
+        cli_has_artifact = any(
+            a == "--artifact" or a.startswith("--artifact=") for a in args)
+        if not cli_has_artifact:
+            for art in cfg_section.get("artifacts", []) or []:
+                if not isinstance(art, dict):
+                    continue
+                tpath = art.get("tarball_path")
+                if not tpath:
+                    continue
+                sub = art.get("dest_subdir") or ""
+                value = f"{tpath}:{sub}" if sub else str(tpath)
+                args.extend(["--artifact", value])
+    sys.exit(cli_main(args))
+
+
 commands = {
   'build-port' : cmd_build_port,
   'rom': cmd_rom,
@@ -3042,6 +3089,7 @@ commands = {
     'tex-scan': cmd_rom_tex_scan,
     'text': cmd_text_manager,
     'build-n64-remote': cmd_build_n64_remote,
+    'deploy-mod': cmd_deploy_mod,
 }
 
 if __name__ == "__main__":
