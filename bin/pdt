@@ -3012,7 +3012,15 @@ def cmd_build_n64_remote(**kwargs):
                 if not src:
                     continue
                 sub = ov.get("dest_subdir") or ""
-                value = f"{src}:{sub}" if sub else str(src)
+                stage = ov.get("stage") or "post-build"
+                # Encode as SOURCE[:SUB[:STAGE]]; omit trailing
+                # defaults to keep the argv human-readable.
+                if stage != "post-build":
+                    value = f"{src}:{sub}:{stage}"
+                elif sub:
+                    value = f"{src}:{sub}"
+                else:
+                    value = str(src)
                 args.extend(["--overlay", value])
     # Default --source to the user's original cwd (pdt chdir's to $PD
     # at startup, but for remote builds we want to rsync the worktree

@@ -242,8 +242,8 @@ class OverlayTests(unittest.TestCase):
         self.assertIn("*.md", argv)
 
     def test_run_inserts_overlays_between_push_and_build(self):
-        ov1 = prb.Overlay(source=self.assets, dest_subdir="a")
-        ov2 = prb.Overlay(source=self.assets, dest_subdir="b")
+        ov1 = prb.Overlay(source=self.assets, dest_subdir="a", stage="pre-build")
+        ov2 = prb.Overlay(source=self.assets, dest_subdir="b", stage="pre-build")
         spec = _make_spec(self.tmp, overlays=(ov1, ov2))
         runner = RecordingRunner()
         prb.RemoteBuilder(spec, runner=runner, log=lambda _m: None).run()
@@ -261,6 +261,39 @@ class OverlayTests(unittest.TestCase):
         # The push rsync still has --delete.
         self.assertIn("--delete", runner.calls[1])
 
+    def test_run_inserts_post_build_overlays_between_build_and_archive(self):
+        # Default stage is post-build.
+        ov = prb.Overlay(source=self.assets, dest_subdir="build/x/mod")
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        runner = RecordingRunner()
+        prb.RemoteBuilder(spec, runner=runner, log=lambda _m: None).run()
+        # Order: mkdir, push, build, overlay, archive, pull = 6
+        kinds = [c[0] for c in runner.calls]
+        self.assertEqual(
+            kinds,
+            ["ssh", "rsync", "ssh", "rsync", "ssh", "rsync"],
+        )
+        # The overlay (call 3) must come *after* the build ssh (call 2)
+        # and *before* the archive ssh (call 4).
+        self.assertIn("pdt psake", runner.calls[2][-1])
+        self.assertNotIn("--delete", runner.calls[3])
+        self.assertIn("tar czf", runner.calls[4][-1])
+
+    def test_run_supports_mixed_pre_and_post_build_overlays(self):
+        pre = prb.Overlay(source=self.assets, dest_subdir="src-assets",
+                          stage="pre-build")
+        post = prb.Overlay(source=self.assets, dest_subdir="build/x/mod",
+                           stage="post-build")
+        spec = _make_spec(self.tmp, overlays=(pre, post))
+        runner = RecordingRunner()
+        prb.RemoteBuilder(spec, runner=runner, log=lambda _m: None).run()
+        # mkdir, push, pre-overlay, build, post-overlay, archive, pull = 7
+        kinds = [c[0] for c in runner.calls]
+        self.assertEqual(
+            kinds,
+            ["ssh", "rsync", "rsync", "ssh", "rsync", "ssh", "rsync"],
+        )
+
     def test_run_raises_when_overlay_source_missing(self):
         ov = prb.Overlay(source=self.tmp / "does-not-exist")
         spec = _make_spec(self.tmp, overlays=(ov,))
@@ -273,11 +306,18 @@ class OverlayTests(unittest.TestCase):
         ov = prb._parse_overlay_arg(str(self.assets))
         self.assertEqual(ov.source, self.assets.resolve())
         self.assertEqual(ov.dest_subdir, "")
+        self.assertEqual(ov.stage, "post-build")
 
     def test_cli_parse_overlay_with_subdir(self):
         ov = prb._parse_overlay_arg(f"{self.assets}:data/foj")
         self.assertEqual(ov.source, self.assets.resolve())
         self.assertEqual(ov.dest_subdir, "data/foj")
+        self.assertEqual(ov.stage, "post-build")
+
+    def test_cli_parse_overlay_with_stage(self):
+        ov = prb._parse_overlay_arg(f"{self.assets}:data:pre-build")
+        self.assertEqual(ov.dest_subdir, "data")
+        self.assertEqual(ov.stage, "pre-build")
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +447,7 @@ class CliDryRunTests(unittest.TestCase):
 
     def test_dry_run_emits_overlay_step_after_push(self):
         (self.tmp / "fojo-assets").mkdir()
-        out = self._run_dry("--overlay", f"{self.tmp / 'fojo-assets'}:data")
+        out = self._run_dry("--overlay", f"{self.tmp / 'fojo-assets'}:data:pre-build")
         lines = [ln for ln in out.splitlines() if ln.strip()]
         # mkdir, push, overlay, build, archive, pull = 6
         self.assertEqual(len(lines), 6)
@@ -419,6 +459,17 @@ class CliDryRunTests(unittest.TestCase):
         self.assertIn("/srv/pd-n64/data", lines[2])
         # And the mkdir step now also creates the overlay subdir.
         self.assertIn("/srv/pd-n64/data", lines[0])
+
+    def test_dry_run_post_build_overlay_runs_between_build_and_archive(self):
+        (self.tmp / "fojo-assets").mkdir()
+        out = self._run_dry("--overlay", f"{self.tmp / 'fojo-assets'}:build/ntsc-final/mod")
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        # mkdir, push, build, overlay, archive, pull = 6
+        self.assertEqual(len(lines), 6)
+        self.assertIn("pdt psake", lines[2])
+        self.assertTrue(lines[3].startswith("rsync"))
+        self.assertNotIn("--delete", lines[3])
+        self.assertIn("tar czf", lines[4])
 
 
 if __name__ == "__main__":

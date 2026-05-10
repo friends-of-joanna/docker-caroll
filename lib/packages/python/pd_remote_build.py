@@ -83,12 +83,12 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 @dataclasses.dataclass
 class Overlay:
-    """A non-built asset tree to rsync on top of the remote worktree
-    after the source push but before the build runs.
+    """A non-built asset tree to rsync on top of the remote worktree.
 
-    Overlays are *additive* (no ``--delete``): they layer files into the
-    build tree so the build can see them, and so they end up inside the
-    final tarball. Multiple overlays apply in declared order.
+    Overlays are *additive* (no ``--delete``): they layer files into
+    the build tree so the build can see them, and/or so they end up
+    inside the final tarball. Multiple overlays apply in declared
+    order, grouped by ``stage``.
 
     Attributes
     ----------
@@ -100,11 +100,22 @@ class Overlay:
     excludes
         Per-overlay rsync excludes (the spec-level excludes are *not*
         applied to overlays, since they're tuned for source trees).
+    stage
+        When to apply the overlay:
+
+        * ``"post-build"`` (default) -- after ``pdt psake`` finishes,
+          before the tarball is created. Use this for shipping
+          non-built assets alongside the build output (e.g. dropping
+          asset files into ``build/<rom>/mod/``).
+        * ``"pre-build"`` -- after the source push, before the build
+          runs. Use this when the build tooling needs to *see* the
+          assets (e.g. a filetable compiler that ingests raw files).
     """
 
     source: Path
     dest_subdir: str = ""
     excludes: Sequence[str] = ()
+    stage: str = "post-build"
 
 
 @dataclasses.dataclass
@@ -408,8 +419,12 @@ class RemoteBuilder:
         steps.append(self.step_mkdir())
         steps.append(self.step_push())
         for ov in spec.overlays:
-            steps.append(self.step_overlay(ov))
+            if ov.stage == "pre-build":
+                steps.append(self.step_overlay(ov))
         steps.append(self.step_build())
+        for ov in spec.overlays:
+            if ov.stage == "post-build":
+                steps.append(self.step_overlay(ov))
         steps.append(self.step_archive(tag))
         if spec.rsync_back:
             steps.append(self.step_pull(tag))
@@ -460,10 +475,12 @@ def build_arg_parser():
                         "remote's existing .pdt.toml in place.")
     p.add_argument("--overlay", action="append", default=[], dest="overlay",
                    help="local asset tree to rsync on top of the remote "
-                        "worktree after push, before build. Format: "
-                        "'SOURCE' or 'SOURCE:DEST_SUBDIR'. Repeatable; "
-                        "overlays apply in declared order. Excludes can "
-                        "only be set via [[remote-build.overlays]] in toml.")
+                        "worktree. Format: 'SOURCE', 'SOURCE:DEST_SUBDIR', "
+                        "or 'SOURCE:DEST_SUBDIR:STAGE' where STAGE is "
+                        "'pre-build' or 'post-build' (default). Repeatable; "
+                        "overlays apply in declared order within each stage. "
+                        "Excludes can only be set via "
+                        "[[remote-build.overlays]] in toml.")
     p.add_argument("--dry-run", action="store_true",
                    help="print argv lists without executing")
     return p
@@ -472,17 +489,27 @@ def build_arg_parser():
 def _parse_overlay_arg(spec_str: str) -> Overlay:
     """Parse a CLI ``--overlay`` value into an :class:`Overlay`.
 
-    Format: ``SOURCE`` or ``SOURCE:DEST_SUBDIR``. We split on the
-    *last* ``:`` so source paths containing colons (rare on unix) can
-    still work as long as the dest_subdir doesn't contain one.
+    Format: ``SOURCE``, ``SOURCE:DEST_SUBDIR``, or
+    ``SOURCE:DEST_SUBDIR:STAGE`` where ``STAGE`` is ``pre-build`` or
+    ``post-build``. The split is colon-delimited from the right;
+    source paths containing colons are unsupported (rare on unix).
     """
-    if ":" in spec_str:
-        source_str, _, sub = spec_str.rpartition(":")
+    parts = spec_str.split(":")
+    stage = "post-build"
+    sub = ""
+    if len(parts) >= 3 and parts[-1] in ("pre-build", "post-build"):
+        stage = parts[-1]
+        sub = parts[-2]
+        source_str = ":".join(parts[:-2])
+    elif len(parts) >= 2:
+        sub = parts[-1]
+        source_str = ":".join(parts[:-1])
     else:
-        source_str, sub = spec_str, ""
+        source_str = parts[0]
     return Overlay(
         source=Path(source_str).expanduser().resolve(),
         dest_subdir=sub,
+        stage=stage,
     )
 
 
@@ -517,11 +544,13 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             build_argv_rsync_push(spec),
         ]
         for ov in spec.overlays:
-            steps_argv.append(build_argv_rsync_overlay(spec, ov))
-        steps_argv.extend([
-            build_argv_ssh_build(spec),
-            build_argv_ssh_archive(spec, tag),
-        ])
+            if ov.stage == "pre-build":
+                steps_argv.append(build_argv_rsync_overlay(spec, ov))
+        steps_argv.append(build_argv_ssh_build(spec))
+        for ov in spec.overlays:
+            if ov.stage == "post-build":
+                steps_argv.append(build_argv_rsync_overlay(spec, ov))
+        steps_argv.append(build_argv_ssh_archive(spec, tag))
         if spec.rsync_back:
             steps_argv.append(build_argv_rsync_pull(spec, tag))
         for argv_step in steps_argv:
