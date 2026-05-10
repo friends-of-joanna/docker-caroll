@@ -68,6 +68,15 @@ DEFAULT_RSYNC_EXCLUDES: tuple[str, ...] = (
 #: Default psake tasklist used to produce a foj N64 build with mod assets.
 DEFAULT_TASKLIST: str = "foj"
 
+#: Paths excluded from every overlay rsync, in addition to whatever
+#: the overlay declares. Overlays are user-curated asset trees, so the
+#: only things we strip unconditionally are VCS/junk directories that
+#: should never be part of a deliverable.
+DEFAULT_OVERLAY_EXCLUDES: tuple[str, ...] = (
+    ".git/",
+    ".DS_Store",
+)
+
 #: Default ROM id whose build artifacts we tar up and ship back.
 DEFAULT_ROM_ID: str = "ntsc-final"
 
@@ -238,6 +247,10 @@ def build_argv_rsync_overlay(spec: RemoteBuildSpec,
     dst_path = f"{base}/{sub}" if sub else base
     dst = f"{spec.remote}:{dst_path}"
     argv = ["rsync", "-az"]
+    # Always strip VCS/junk; then apply any per-overlay excludes the
+    # caller asked for. (We don't dedupe; rsync tolerates repeats.)
+    for ex in DEFAULT_OVERLAY_EXCLUDES:
+        argv.extend(["--exclude", ex])
     for ex in overlay.excludes:
         argv.extend(["--exclude", ex])
     if spec.extra_ssh_opts:

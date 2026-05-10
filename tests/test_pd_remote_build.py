@@ -241,6 +241,14 @@ class OverlayTests(unittest.TestCase):
         self.assertIn(".git", argv)
         self.assertIn("*.md", argv)
 
+    def test_overlay_rsync_includes_default_excludes(self):
+        ov = prb.Overlay(source=self.assets)
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_rsync_overlay(spec, ov)
+        for ex in prb.DEFAULT_OVERLAY_EXCLUDES:
+            self.assertIn(ex, argv,
+                          f"overlay rsync missing default exclude: {ex}")
+
     def test_run_inserts_overlays_between_push_and_build(self):
         ov1 = prb.Overlay(source=self.assets, dest_subdir="a", stage="pre-build")
         ov2 = prb.Overlay(source=self.assets, dest_subdir="b", stage="pre-build")
