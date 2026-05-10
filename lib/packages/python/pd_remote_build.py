@@ -82,6 +82,32 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 
 @dataclasses.dataclass
+class Overlay:
+    """A non-built asset tree to rsync on top of the remote worktree
+    after the source push but before the build runs.
+
+    Overlays are *additive* (no ``--delete``): they layer files into the
+    build tree so the build can see them, and so they end up inside the
+    final tarball. Multiple overlays apply in declared order.
+
+    Attributes
+    ----------
+    source
+        Local directory whose contents are pushed.
+    dest_subdir
+        Path relative to ``RemoteBuildSpec.remote_path`` where the
+        overlay lands. Empty string means "the worktree root".
+    excludes
+        Per-overlay rsync excludes (the spec-level excludes are *not*
+        applied to overlays, since they're tuned for source trees).
+    """
+
+    source: Path
+    dest_subdir: str = ""
+    excludes: Sequence[str] = ()
+
+
+@dataclasses.dataclass
 class RemoteBuildSpec:
     """Inputs to a remote N64 build invocation.
 
@@ -138,6 +164,7 @@ class RemoteBuildSpec:
     extra_ssh_opts: Sequence[str] = ()
     rsync_back: bool = True
     remote_config: Optional[str] = None
+    overlays: Sequence[Overlay] = ()
 
     def resolved_artifacts(self) -> List[str]:
         """Return the artifact glob list with ``rom_id`` substituted."""
@@ -170,13 +197,42 @@ def _ssh_prefix(spec: RemoteBuildSpec) -> List[str]:
 
 
 def build_argv_ssh_mkdir(spec: RemoteBuildSpec) -> List[str]:
-    """argv for: ssh remote 'mkdir -p <remote_path>'.
+    """argv for: ssh remote 'mkdir -p <remote_path> [overlay subdirs...]'.
 
     Run before the rsync push so a fresh remote box doesn't fail with
-    "No such file or directory".
+    "No such file or directory". Also pre-creates each overlay's
+    ``dest_subdir`` so the overlay rsyncs land in the right place
+    without needing modern rsync's ``--mkpath``.
     """
-    remote_sh = f"mkdir -p {shlex.quote(spec.remote_path)}"
+    base = spec.remote_path.rstrip("/")
+    targets = [base]
+    for ov in spec.overlays:
+        sub = (ov.dest_subdir or "").strip("/")
+        if sub:
+            targets.append(f"{base}/{sub}")
+    remote_sh = "mkdir -p " + " ".join(shlex.quote(t) for t in targets)
     return _ssh_prefix(spec) + [remote_sh]
+
+
+def build_argv_rsync_overlay(spec: RemoteBuildSpec,
+                              overlay: Overlay) -> List[str]:
+    """argv for: rsync local overlay.source/ → remote subdir (additive).
+
+    Notably *no* ``--delete`` flag: overlays add files to the build
+    tree, they don't replace it.
+    """
+    src = str(overlay.source).rstrip("/") + "/"
+    sub = (overlay.dest_subdir or "").strip("/")
+    base = spec.remote_path.rstrip("/")
+    dst_path = f"{base}/{sub}" if sub else base
+    dst = f"{spec.remote}:{dst_path}"
+    argv = ["rsync", "-az"]
+    for ex in overlay.excludes:
+        argv.extend(["--exclude", ex])
+    if spec.extra_ssh_opts:
+        argv.extend(["-e", "ssh " + " ".join(shlex.quote(t) for t in spec.extra_ssh_opts)])
+    argv.extend([src, dst])
+    return argv
 
 
 def build_argv_rsync_push(spec: RemoteBuildSpec) -> List[str]:
@@ -311,6 +367,12 @@ class RemoteBuilder:
         self._runner(argv)
         return argv
 
+    def step_overlay(self, overlay: Overlay) -> List[str]:
+        argv = build_argv_rsync_overlay(self.spec, overlay)
+        self._log("[overlay] " + " ".join(shlex.quote(a) for a in argv))
+        self._runner(argv)
+        return argv
+
     def step_build(self) -> List[str]:
         argv = build_argv_ssh_build(self.spec)
         self._log("[build] " + " ".join(shlex.quote(a) for a in argv))
@@ -337,10 +399,16 @@ class RemoteBuilder:
             raise FileNotFoundError(f"source dir not found: {spec.source}")
         self._mkdir(spec.out_dir)
 
+        for ov in spec.overlays:
+            if not ov.source.is_dir():
+                raise FileNotFoundError(f"overlay source not found: {ov.source}")
+
         tag = spec.resolved_tag()
         steps: List[List[str]] = []
         steps.append(self.step_mkdir())
         steps.append(self.step_push())
+        for ov in spec.overlays:
+            steps.append(self.step_overlay(ov))
         steps.append(self.step_build())
         steps.append(self.step_archive(tag))
         if spec.rsync_back:
@@ -390,9 +458,32 @@ def build_arg_parser():
                         "be copied into <remote-path>/.pdt.toml before psake "
                         "runs (e.g. ~/.config/pdt.toml). default: leave the "
                         "remote's existing .pdt.toml in place.")
+    p.add_argument("--overlay", action="append", default=[], dest="overlay",
+                   help="local asset tree to rsync on top of the remote "
+                        "worktree after push, before build. Format: "
+                        "'SOURCE' or 'SOURCE:DEST_SUBDIR'. Repeatable; "
+                        "overlays apply in declared order. Excludes can "
+                        "only be set via [[remote-build.overlays]] in toml.")
     p.add_argument("--dry-run", action="store_true",
                    help="print argv lists without executing")
     return p
+
+
+def _parse_overlay_arg(spec_str: str) -> Overlay:
+    """Parse a CLI ``--overlay`` value into an :class:`Overlay`.
+
+    Format: ``SOURCE`` or ``SOURCE:DEST_SUBDIR``. We split on the
+    *last* ``:`` so source paths containing colons (rare on unix) can
+    still work as long as the dest_subdir doesn't contain one.
+    """
+    if ":" in spec_str:
+        source_str, _, sub = spec_str.rpartition(":")
+    else:
+        source_str, sub = spec_str, ""
+    return Overlay(
+        source=Path(source_str).expanduser().resolve(),
+        dest_subdir=sub,
+    )
 
 
 def cli_main(argv: Optional[Sequence[str]] = None) -> int:
@@ -401,6 +492,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         print("error: --remote and --remote-path are required (or set them "
               "in .pdt.toml under [remote-build])", file=__import__("sys").stderr)
         return 2
+    overlays = tuple(_parse_overlay_arg(s) for s in (args.overlay or []))
     spec = RemoteBuildSpec(
         remote=args.remote,
         remote_path=args.remote_path,
@@ -413,19 +505,26 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         extra_ssh_opts=tuple(args.ssh_opt),
         rsync_back=not args.no_rsync_back,
         remote_config=args.remote_config,
+        overlays=overlays,
     )
 
     if args.dry_run:
         # Print argv for every step without running anything. Use a
         # fixed tag so the output is reproducible.
         tag = spec.resolved_tag()
-        for argv_step in (
+        steps_argv = [
             build_argv_ssh_mkdir(spec),
             build_argv_rsync_push(spec),
+        ]
+        for ov in spec.overlays:
+            steps_argv.append(build_argv_rsync_overlay(spec, ov))
+        steps_argv.extend([
             build_argv_ssh_build(spec),
             build_argv_ssh_archive(spec, tag),
-            *( [build_argv_rsync_pull(spec, tag)] if spec.rsync_back else [] ),
-        ):
+        ])
+        if spec.rsync_back:
+            steps_argv.append(build_argv_rsync_pull(spec, tag))
+        for argv_step in steps_argv:
             print(" ".join(shlex.quote(a) for a in argv_step))
         return 0
 

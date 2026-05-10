@@ -184,6 +184,103 @@ class ArgvBuilderTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Overlay tests
+# ---------------------------------------------------------------------------
+
+
+class OverlayTests(unittest.TestCase):
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.assets = self.tmp / "assets"
+        self.assets.mkdir()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_mkdir_step_includes_overlay_subdirs(self):
+        ov = prb.Overlay(source=self.assets, dest_subdir="data/foj")
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_ssh_mkdir(spec)
+        remote_sh = argv[-1]
+        self.assertIn("mkdir -p", remote_sh)
+        self.assertIn("/home/kara/build/foj-n64", remote_sh)
+        self.assertIn("/home/kara/build/foj-n64/data/foj", remote_sh)
+
+    def test_mkdir_step_omits_blank_subdir(self):
+        ov = prb.Overlay(source=self.assets, dest_subdir="")
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_ssh_mkdir(spec)
+        # Only the base path is mkdir'd; no empty trailing token.
+        self.assertEqual(
+            argv[-1].count("/home/kara/build/foj-n64"), 1)
+
+    def test_overlay_rsync_is_additive_no_delete(self):
+        ov = prb.Overlay(source=self.assets, dest_subdir="data")
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_rsync_overlay(spec, ov)
+        self.assertEqual(argv[0], "rsync")
+        self.assertIn("-az", argv)
+        self.assertNotIn("--delete", argv)
+        self.assertEqual(argv[-2], str(self.assets) + "/")
+        self.assertEqual(argv[-1],
+                         "linuxbox:/home/kara/build/foj-n64/data")
+
+    def test_overlay_rsync_to_root_when_no_subdir(self):
+        ov = prb.Overlay(source=self.assets)
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_rsync_overlay(spec, ov)
+        self.assertEqual(argv[-1], "linuxbox:/home/kara/build/foj-n64")
+
+    def test_overlay_rsync_honors_per_overlay_excludes(self):
+        ov = prb.Overlay(source=self.assets, excludes=(".git", "*.md"))
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        argv = prb.build_argv_rsync_overlay(spec, ov)
+        self.assertIn("--exclude", argv)
+        self.assertIn(".git", argv)
+        self.assertIn("*.md", argv)
+
+    def test_run_inserts_overlays_between_push_and_build(self):
+        ov1 = prb.Overlay(source=self.assets, dest_subdir="a")
+        ov2 = prb.Overlay(source=self.assets, dest_subdir="b")
+        spec = _make_spec(self.tmp, overlays=(ov1, ov2))
+        runner = RecordingRunner()
+        prb.RemoteBuilder(spec, runner=runner, log=lambda _m: None).run()
+        # Order: mkdir(ssh), push(rsync), overlay1(rsync), overlay2(rsync),
+        # build(ssh), archive(ssh), pull(rsync) = 7 calls.
+        self.assertEqual(len(runner.calls), 7)
+        kinds = [c[0] for c in runner.calls]
+        self.assertEqual(
+            kinds,
+            ["ssh", "rsync", "rsync", "rsync", "ssh", "ssh", "rsync"],
+        )
+        # The two overlay rsyncs are additive (no --delete).
+        self.assertNotIn("--delete", runner.calls[2])
+        self.assertNotIn("--delete", runner.calls[3])
+        # The push rsync still has --delete.
+        self.assertIn("--delete", runner.calls[1])
+
+    def test_run_raises_when_overlay_source_missing(self):
+        ov = prb.Overlay(source=self.tmp / "does-not-exist")
+        spec = _make_spec(self.tmp, overlays=(ov,))
+        runner = RecordingRunner()
+        with self.assertRaises(FileNotFoundError):
+            prb.RemoteBuilder(spec, runner=runner, log=lambda _m: None).run()
+        self.assertEqual(runner.calls, [])
+
+    def test_cli_parse_overlay_source_only(self):
+        ov = prb._parse_overlay_arg(str(self.assets))
+        self.assertEqual(ov.source, self.assets.resolve())
+        self.assertEqual(ov.dest_subdir, "")
+
+    def test_cli_parse_overlay_with_subdir(self):
+        ov = prb._parse_overlay_arg(f"{self.assets}:data/foj")
+        self.assertEqual(ov.source, self.assets.resolve())
+        self.assertEqual(ov.dest_subdir, "data/foj")
+
+
+# ---------------------------------------------------------------------------
 # Orchestrator tests
 # ---------------------------------------------------------------------------
 
@@ -307,6 +404,21 @@ class CliDryRunTests(unittest.TestCase):
     def test_dry_run_includes_tag_in_tarball(self):
         out = self._run_dry()
         self.assertIn("pd-n64-ntsc-final-FIXED.tgz", out)
+
+    def test_dry_run_emits_overlay_step_after_push(self):
+        (self.tmp / "fojo-assets").mkdir()
+        out = self._run_dry("--overlay", f"{self.tmp / 'fojo-assets'}:data")
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        # mkdir, push, overlay, build, archive, pull = 6
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[0].startswith("ssh"))
+        self.assertTrue(lines[1].startswith("rsync"))   # push (--delete)
+        self.assertIn("--delete", lines[1])
+        self.assertTrue(lines[2].startswith("rsync"))   # overlay
+        self.assertNotIn("--delete", lines[2])
+        self.assertIn("/srv/pd-n64/data", lines[2])
+        # And the mkdir step now also creates the overlay subdir.
+        self.assertIn("/srv/pd-n64/data", lines[0])
 
 
 if __name__ == "__main__":

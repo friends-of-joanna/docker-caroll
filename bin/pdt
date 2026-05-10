@@ -2997,6 +2997,23 @@ def cmd_build_n64_remote(**kwargs):
             args.append("--no-rsync-back")
         for opt in cfg_section.get("ssh_opts", []) or []:
             args.extend(["--ssh-opt", str(opt)])
+        # [[remote-build.overlays]] -- non-built asset trees layered on
+        # top of the worktree before the remote build. Each entry is an
+        # inline table with `source` (required) and optional
+        # `dest_subdir`. CLI --overlay flags from the user take
+        # precedence (they appear before the synthesized ones below
+        # only by convention; argparse with action=append keeps order).
+        cli_has_overlay = any(a == "--overlay" or a.startswith("--overlay=") for a in args)
+        if not cli_has_overlay:
+            for ov in cfg_section.get("overlays", []) or []:
+                if not isinstance(ov, dict):
+                    continue
+                src = ov.get("source")
+                if not src:
+                    continue
+                sub = ov.get("dest_subdir") or ""
+                value = f"{src}:{sub}" if sub else str(src)
+                args.extend(["--overlay", value])
     # Default --source to the user's original cwd (pdt chdir's to $PD
     # at startup, but for remote builds we want to rsync the worktree
     # the user actually invoked pdt from).
