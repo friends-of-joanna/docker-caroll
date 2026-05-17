@@ -3022,6 +3022,15 @@ def cmd_build_n64_remote(**kwargs):
                 else:
                     value = str(src)
                 args.extend(["--overlay", value])
+        # [remote-build].artifacts -- explicit tarball artifact list.
+        # CLI --artifact flags take precedence; if the user passes any,
+        # the toml list is ignored entirely (no merge).
+        cli_has_artifact = any(
+            a == "--artifact" or a.startswith("--artifact=") for a in args)
+        if not cli_has_artifact:
+            for art in cfg_section.get("artifacts", []) or []:
+                if art:
+                    args.extend(["--artifact", str(art)])
     # Default --source to the user's original cwd (pdt chdir's to $PD
     # at startup, but for remote builds we want to rsync the worktree
     # the user actually invoked pdt from).

@@ -494,6 +494,13 @@ def build_arg_parser():
                         "overlays apply in declared order within each stage. "
                         "Excludes can only be set via "
                         "[[remote-build.overlays]] in toml.")
+    p.add_argument("--artifact", action="append", default=[], dest="artifact",
+                   help="remote-relative path to include in the tarball "
+                        "(relative to --remote-path). Repeatable. If not "
+                        "given, defaults to "
+                        "'build/<rom-id>/pd.z64' and 'build/<rom-id>/mod'. "
+                        "Can also be set via [remote-build].artifacts in "
+                        ".pdt.toml.")
     p.add_argument("--dry-run", action="store_true",
                    help="print argv lists without executing")
     return p
@@ -546,6 +553,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         rsync_back=not args.no_rsync_back,
         remote_config=args.remote_config,
         overlays=overlays,
+        artifacts=tuple(args.artifact) if args.artifact else None,
     )
 
     if args.dry_run:
