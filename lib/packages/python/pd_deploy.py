@@ -115,6 +115,11 @@ class DeploySpec:
     clean
         If True, rsync runs with ``--delete`` -- destructive but
         guarantees no stale files from previous deploys.
+    global_excludes
+        Extra rsync excludes applied to *every* artifact rsync, in
+        addition to ``DEFAULT_DEPLOY_EXCLUDES`` and each artifact's own
+        ``excludes``. Used to protect files that must never be
+        overwritten (e.g. the stock ROM given by ``$PD_ROMFILE``).
     """
 
     install_dir: Path
@@ -123,6 +128,7 @@ class DeploySpec:
     tarball: Optional[Path] = None
     tarball_glob: str = DEFAULT_TARBALL_GLOB
     clean: bool = False
+    global_excludes: Sequence[str] = ()
 
 
 @dataclasses.dataclass
@@ -186,6 +192,8 @@ def build_argv_rsync_artifact(spec: DeploySpec,
     if spec.clean:
         argv.append("--delete")
     for ex in DEFAULT_DEPLOY_EXCLUDES:
+        argv.extend(["--exclude", ex])
+    for ex in spec.global_excludes:
         argv.extend(["--exclude", ex])
     for ex in artifact.excludes:
         argv.extend(["--exclude", ex])
@@ -337,6 +345,14 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
               file=__import__("sys").stderr)
         return 2
 
+    # Protect the stock ROM from being overwritten during deploy.
+    # PD_ROMFILE is injected into the environment from .pdt.toml [env]
+    # before cli_main is called, so we can read it here.
+    romfile = os.environ.get("PD_ROMFILE", "").strip()
+    global_excludes: tuple[str, ...] = ()
+    if romfile:
+        global_excludes = (os.path.basename(romfile),)
+
     spec = DeploySpec(
         install_dir=Path(args.install_dir).expanduser().resolve(),
         artifacts=tuple(_parse_artifact_arg(s) for s in args.artifact),
@@ -346,6 +362,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
                     if args.tarball else None,
         tarball_glob=args.tarball_glob,
         clean=args.clean,
+        global_excludes=global_excludes,
     )
 
     if args.dry_run:
