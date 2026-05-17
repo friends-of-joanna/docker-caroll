@@ -271,6 +271,10 @@ class Deployer:
             self._runner(extract_argv)
             steps.append(extract_argv)
             for art in spec.artifacts:
+                src_path = extract_root / art.tarball_path
+                if not src_path.exists():
+                    self._log(f"[skip]    {art.tarball_path!r} not in tarball")
+                    continue
                 argv = build_argv_rsync_artifact(spec, art, extract_root)
                 self._log("[install] " + " ".join(shlex.quote(a) for a in argv))
                 self._runner(argv)
