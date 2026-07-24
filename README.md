@@ -51,31 +51,35 @@ export PD_CONTAINER_MANAGER=podman
 
 ## Usage
 
+### N64 build pipeline (docker/psake)
+
+The following commands orchestrate N64 ROM builds and related artifacts via PowerShell psake tasks inside a containerized environment:
+
 ``` bash
 cd ~/src/perfect-dark
 pd make extract
 pd make -j rom
 
-# drop into shell mounted into PD
+# drop into shell mounted into PD (N64 build environment)
 pd bash
 
-# defaults to --tasklist make-perfectdark
+# N64 build defaults to --tasklist make-perfectdark
 pd psake
 
-# builds pd, builds mouse injector and makes a new gepd bundle (with no rom in archive)
+# N64 build: perfect-dark + mouseinjector + GEPD bundle (no rom in archive)
 pd psake --tasklist make-gepdbundle
 
-# make a gepd bundle but pointed at a rom built by an arbitrary worktree
+# N64 build: GEPD bundle from an arbitrary worktree
 PD=~/src/perfect-dark-experimental pd psake --tasklist make-gepdbundle
 ```
 
-## psake tasks
+### N64 psake tasks
 
-- `clean-perfectdark`
-- `make-perfectdark`
-- `clean-mouseinjector`
-- `make-mouseinjector`
-- `make-gepdbundle`
+- `clean-perfectdark` — Clean N64 Perfect Dark build artifacts
+- `make-perfectdark` — Build N64 Perfect Dark ROM
+- `clean-mouseinjector` — Clean MouseInjector build
+- `make-mouseinjector` — Build MouseInjector plugin for GEPD (Windows DLL)
+- `make-gepdbundle` — Build N64 ROM + MouseInjector and bundle with 1964GEPD emulator
 
 
 
@@ -137,11 +141,9 @@ to use it. Verbosity flags: `pdt -v` (info), `pdt -vv` (debug),
 `pdt -q` (errors only). All log output goes to stderr; stdout is
 reserved for command payloads.
 
-## remote N64 builds: `pdt build-n64-remote`
+## N64 build pipeline: Remote N64 builds via `pdt build-n64-remote`
 
-The macOS dev box can't build N64 ROMs, but a remote Linux box with
-the IDO toolchain installed can. The `build-n64-remote` subcommand
-runs the four-step rsync → ssh build → ssh tar → rsync-back loop:
+For N64 ROM builds, the macOS dev box requires a remote Linux box with the IDO toolchain installed. The `build-n64-remote` subcommand orchestrates the complete N64 pipeline: rsync worktree → remote ssh N64 build → tar artifacts → rsync back to host:
 
 ```sh
 # one-shot, all flags on the CLI
@@ -226,4 +228,180 @@ pdt genjson vanilla_files.json
 ```
 
 **⚠️ Important:** Do not run `--help` with these subcommands. Some may execute instead of showing help and could cause unintended side effects. Refer to the inline usage strings in the command output if needed.
+
+## Container utilities: `pdt bash` / `pdt psake` (N64 build pipeline)
+
+These commands operate on the **N64 build pipeline** inside the containerized build environment.
+
+### Interactive shell in container
+```sh
+# Drop into bash inside the docker-caroll container with all N64 build mounts/env configured
+pdt bash
+```
+
+Useful for interactive N64 builds, debugging, or one-off commands inside the N64 build environment.
+
+### N64 build orchestration with PowerShell psake
+```sh
+# Run default N64 tasklist (make-perfectdark)
+pdt psake
+
+# Explicit N64 tasklist
+pdt psake --tasklist make-perfectdark,make-mouseinjector
+
+# Pass custom properties to N64 build
+pdt psake --tasklist make-perfectdark --properties "SPEEDRUN_BUILD=1"
+
+# Chained N64 tasks
+pdt psake --tasklist clean-perfectdark,make-perfectdark
+```
+
+N64-specific tasks (from `scripts/psake/psakefile.ps1`):
+- `clean-perfectdark` — Wipe N64 Perfect Dark build artifacts
+- `make-perfectdark` — Build N64 Perfect Dark ROM
+- `clean-mouseinjector` — Clean MouseInjector build
+- `make-mouseinjector` — Build MouseInjector plugin for GEPD (Windows DLL)
+- `make-gepdbundle` — Build and bundle 1964GEPD with MouseInjector and latest N64 ROM
+
+Psake tasks support environment-driven customization (see `.pdt.toml` `[env]` section for N64 build defaults).
+
+## ROM introspection and analysis: `pdt rom`
+
+The `pdt rom` command dispatches to leylinelib's ROM driver for file extraction, segment inspection, and ROM manipulation. Subcommands:
+
+```sh
+# List all files in vanilla ROM with sizes and offsets
+pdt rom files [--simple]
+
+# Extract a file by ID or name
+pdt rom extract <file-name-or-id> <output-path>
+
+# Show detailed segment metadata
+pdt rom segments
+
+# Get info about ROM structure
+pdt rom info
+```
+
+Example:
+```sh
+# Find file IDs for all vanilla files
+pdt rom files --simple | head -20
+
+# Extract a specific file
+pdt rom extract "arch_main.bin" ./output/
+```
+
+**Attribution:** ROM parsing and file extraction primitives adapted from Ryan Dwyer's Perfect Dark tools (filetable parsing, segment offsets, ROMPath wrapper).
+
+## Texture utilities: `pdt tex2png` / `pdt png2tex` / `pdt tex-scan`
+
+Perfect Dark textures use N64-native formats. These tools convert between binary and PNG:
+
+### Decode binary texture → PNG
+```sh
+pdt tex2png <input.bin> <output.png>
+
+# Example: convert an extracted texture
+pdt tex2png texture_data.bin preview.png
+```
+
+### Encode PNG → binary texture
+```sh
+pdt png2tex <input.png> <output.bin> [--format FORMAT]
+
+# Supported formats: rgba32, rgba16, rgb24, ia16, ia8, ia4, i8, i4,
+#                   ci8/rgba_ci8, ci4/rgba_ci4, ia_ci8, ia_ci4
+
+# Example: auto-detect format from image
+pdt png2tex mytext.png texture.bin
+
+# Explicit format (faster, avoids auto-detection overhead)
+pdt png2tex character_head.png char.bin --format rgba16
+```
+
+### Extract all textures from ROM or directory
+```sh
+# Scan ROM and export all embedded textures as PNGs
+pdt tex-scan <rom.z64> [-o output_dir]
+
+# Or scan a directory of .bin texture files
+pdt tex-scan ./textures_in/ -o ./textures_out/
+```
+
+**Attribution:** Texture codec and format handling derived from Raf's Perfect Dark Blender project and Ryan Dwyer's texture-extractor scripts. ROM-parsing primitives adapted from Ryan Dwyer's Perfect Dark tools.
+
+## Text data utilities: `pdt text`
+
+Extract and repack Perfect Dark text strings (dialogue, menus, etc.):
+
+```sh
+# Extract text strings from binary to plaintext
+pdt text extract <input.bin> <output.txt>
+
+# Pack modified text strings back to binary
+pdt text build <input.txt> <output.bin>
+```
+
+Example workflow:
+```sh
+pdt text extract original.bin strings.txt
+# Edit strings.txt as needed...
+pdt text build strings.txt modified.bin
+```
+
+## PC Port builds: `pdt build-port`
+
+Compile the Perfect Dark PC port via CMake (requires native build tools, not containerized):
+
+```sh
+pdt build-port [--clean] [--i386] [--debug] [-j JOBS]
+
+# Full clean rebuild with debug symbols
+pdt build-port --clean --debug -j 8
+
+# 32-bit i686 build
+pdt build-port --i386
+
+# Release build with optimization
+pdt build-port -j $(nproc)
+```
+
+Flags:
+- `--clean` — Wipe build dir and regenerate CMake files
+- `--i386` — Target 32-bit i686 (adds `-m32` flags)
+- `--debug` — Debug build with DPRINT enabled
+- `-j JOBS` — Parallel build jobs (default: CPU count)
+
+## Mod deployment: `pdt deploy-mod`
+
+Deploy a built mod tarball into a local Perfect Dark installation:
+
+```sh
+pdt deploy-mod [--from TARBALL] [--tarball-glob PATTERN] \
+               [--install-dir DIR] [--clean]
+```
+
+Reads defaults from `.pdt.toml`'s `[deploy]` section (if present). Example config:
+
+```toml
+[deploy]
+install_dir = "~/Library/Application Support/perfectdark-friends-of-joanna/v0.3"
+clean = false
+
+[[deploy.artifacts]]
+tarball_path = "./build/mod_fojo.tar.gz"
+dest_subdir = "."
+```
+
+Then simply:
+```sh
+pdt deploy-mod
+```
+
+Flags:
+- `--from TARBALL` — Explicit tarball to deploy
+- `--tarball-glob PATTERN` — Deploy matching tarballs (e.g., `build/*.tar.gz`)
+- `--install-dir DIR` — Target install directory (default: from config)
+- `--clean` — Remove existing mods before deploying
 
