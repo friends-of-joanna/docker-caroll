@@ -173,4 +173,57 @@ The build target on the remote is whatever `pdt psake --tasklist
 <TASKLIST>` does in that worktree (default: `foj`); if your remote
 psake task is named something else, pass `--tasklist NAME`.
 
+## filetable management: `pdt gendat` / `pdt merge-filetables` / `pdt build-mod-filetable`
+
+The `pdt` tool includes subcommands for managing Perfect Dark file tables (binary `.dat` metadata and JSON manifests). Common operations:
+
+### Generate binary filetable from JSON
+```sh
+# Converts an existing filetable.json to binary filetable.dat
+pdt gendat <input.json> <output.dat> [--rom-search-dir <dir>]
+
+# Example: you have a merged manifest, need the .dat
+pdt gendat filetable.json archive/filetable.dat
+```
+
+### Merge multiple mod filetables into a release
+```sh
+# Scans workspace for mod_xxx_filetable.json, merges and assigns sequential IDs
+pdt merge-filetables [workspace_root] \
+  [--mods-root <dir>] \
+  [--mod-order mod1,mod2,...] \
+  [--output <dir>]
+
+# Example: combine mod_fojo_filetable.json and mod_aio_filetable.json into a release
+pdt merge-filetables . --output ./archive
+
+# With explicit mod order:
+pdt merge-filetables . --mod-order mod_fojo,mod_aio --output ./archive
+```
+
+Outputs both `filetable.json` (human-readable) and `filetable.dat` (binary, engine-ready).
+
+### Build per-mod filetable fragment
+```sh
+# Allocates local file IDs for a single mod (replaces → vanilla ID, new files → 2018+)
+# Persists texture ID mappings in <mod-name>_texmap.json for rebuild stability
+pdt build-mod-filetable <mod-name> \
+  [--workspace <dir>] \
+  [--output <dir>] \
+  [--vanilla-tex-count <N>]
+
+# Example: build a standalone mod release
+pdt build-mod-filetable mod_custom --workspace . --output ./mod_custom/
+```
+
+### Generate filetable JSON from ROM
+```sh
+# Introspects a ROM to extract vanilla file metadata
+pdt genjson <output.json>
+
+# Example: dump vanilla file list as reference
+pdt genjson vanilla_files.json
+```
+
+**⚠️ Important:** Do not run `--help` with these subcommands. Some may execute instead of showing help and could cause unintended side effects. Refer to the inline usage strings in the command output if needed.
 
