@@ -638,6 +638,68 @@ static const char *format_name(uint8_t format, uint8_t depth) {
 	}
 }
 
+static bool add_unique_u16(uint16_t *arr, int *count, int max, uint16_t value) {
+	for (int i = 0; i < *count; i++) {
+		if (arr[i] == value) return true;
+	}
+	if (*count >= max) return false;
+	arr[(*count)++] = value;
+	return true;
+}
+
+static void collect_ids_from_gdl(const uint8_t *gdl, uint32_t gdl_len,
+		uint16_t *ids, int *num_ids, int max_ids)
+{
+	for (uint32_t off = 0; off + 8 <= gdl_len; off += 8) {
+		uint32_t w0 = be32(gdl + off);
+		uint32_t w1 = be32(gdl + off + 4);
+		uint8_t cmd = (uint8_t)((w0 >> 24) & 0xff);
+
+		if (cmd == 0xc0) {
+			uint16_t t0 = (uint16_t)(w1 & 0x0fff);
+			add_unique_u16(ids, num_ids, max_ids, t0);
+
+			/* Repurposed G_NOOP dual-texture form: only subcmd==1 has t1. */
+			uint8_t subcmd = (uint8_t)(w0 & 0xff);
+			if (subcmd == 1) {
+				uint16_t t1 = (uint16_t)((w1 >> 12) & 0x0fff);
+				add_unique_u16(ids, num_ids, max_ids, t1);
+			}
+		}
+
+		if (cmd == 0xb8) {
+			break;
+		}
+	}
+}
+
+static int cmp_u16(const void *a, const void *b) {
+	uint16_t ua = *(const uint16_t *)a;
+	uint16_t ub = *(const uint16_t *)b;
+	if (ua < ub) return -1;
+	if (ua > ub) return 1;
+	return 0;
+}
+
+static int collect_model_gdl_texture_ids(struct model *m, uint16_t *ids, int max_ids) {
+	int num_ids = 0;
+
+	for (int i = 0; i < m->num_nodes; i++) {
+		struct model_node *n = &m->nodes[i];
+		if (n->type != NT_DL) continue;
+
+		if (n->rd.dl.opagdl && n->rd.dl.opagdl_len > 0) {
+			collect_ids_from_gdl(n->rd.dl.opagdl, n->rd.dl.opagdl_len, ids, &num_ids, max_ids);
+		}
+		if (n->rd.dl.xlugdl && n->rd.dl.xlugdl_len > 0) {
+			collect_ids_from_gdl(n->rd.dl.xlugdl, n->rd.dl.xlugdl_len, ids, &num_ids, max_ids);
+		}
+	}
+
+	qsort(ids, num_ids, sizeof(ids[0]), cmp_u16);
+	return num_ids;
+}
+
 /* Collect children of a node into an array */
 static int get_children(struct model *m, int node_id, int *out, int max) {
 	int count = 0;
@@ -755,6 +817,9 @@ static void json_emit_model(struct model *m, const char *filename) {
 	printf("{\n");
 	printf("  \"file\": \"%s\",\n", filename);
 
+	uint16_t gdl_tex_ids[512];
+	int num_gdl_tex_ids = collect_model_gdl_texture_ids(m, gdl_tex_ids, 512);
+
 	/* modeldef */
 	printf("  \"modeldef\": {\n");
 	printf("    \"skel\": %u,\n", m->skel);
@@ -790,6 +855,15 @@ static void json_emit_model(struct model *m, const char *filename) {
 		printf("      \"ptr_raw\": %u,\n", tc->ptr_raw);
 		printf("      \"texdata_len\": %u\n", tc->texdata_len);
 		printf("    }%s\n", i < m->num_texconfigs - 1 ? "," : "");
+	}
+	printf("  ],\n");
+
+	/* Actual texture IDs referenced by G_NOOP texture-binding commands in GDL. */
+	printf("  \"gdl_texture_ids\": [\n");
+	for (int i = 0; i < num_gdl_tex_ids; i++) {
+		printf("    { \"id\": %u, \"hex\": \"0x%04x\" }%s\n",
+			(unsigned)gdl_tex_ids[i], (unsigned)gdl_tex_ids[i],
+			i < num_gdl_tex_ids - 1 ? "," : "");
 	}
 	printf("  ],\n");
 

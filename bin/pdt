@@ -2212,6 +2212,8 @@ def _get_alt_rom_driver(filename, search_dirs):
         lib_path = root_path / "lib/packages/python"
         if str(lib_path) not in sys.path:
             sys.path.insert(0, str(lib_path))
+        # Lazy-init PDEnv so _pd_env_paths is populated on host-only invocations
+        get_pd_env()
         # Provide the env vars leylinelib insists on
         os.environ.setdefault('PD', pd_env._pd_env_paths.get('PD', '/tmp/dummy'))
         os.environ.setdefault('PDSHARE', pd_env._pd_env_paths.get('PDSHARE', '/tmp/dummy'))
@@ -2645,8 +2647,8 @@ def cmd_merge_filetables(**kwargs):
         except json.JSONDecodeError as e:
             print(f"Error parsing {json_path}: {e}")
 
-    if max_id >= 4096:
-        print(f"ERROR: Max file ID {max_id} exceeds ROMDATA_MAX_FILES (4096). Bump the engine constant before regenerating.", file=sys.stderr)
+    if max_id >= 8192:
+        print(f"ERROR: Max file ID {max_id} exceeds ROMDATA_MAX_FILES (8192). Bump the engine constant before regenerating.", file=sys.stderr)
         sys.exit(1)
 
     final_files_list = []
@@ -2757,37 +2759,91 @@ def cmd_genjson(**kwargs):
 # ---------------------------------------------------------------
 _vanilla_rom_file_id_map_cache = None
 
-def _vanilla_rom_file_id_map():
-    global _vanilla_rom_file_id_map_cache
-    if _vanilla_rom_file_id_map_cache is not None:
-        return _vanilla_rom_file_id_map_cache
-    print("Running 'pdt rom files' to generate vanilla file ID map...")
-    try:
-        cmd = [sys.argv[0], 'rom', 'files', '--simple']
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        output = result.stdout
-    except subprocess.CalledProcessError as e:
-        print(f"Error running pdt rom files: {e}", file=sys.stderr)
-        sys.exit(1)
 
+def _parse_vanilla_filetable_dat(path):
+    """Parse a PDFT v1/v2/v3 filetable.dat and return {name: fileId}.
+
+    Used to augment the rom-derived file_map with entries that exist
+    only in an overlay filetable.dat (e.g. FOJ ships an `archive/filetable.dat`
+    that extends vanilla file IDs past what `pdt rom files` reports).
+    """
     file_map = {}
-    line_regex = re.compile(r'^\s*(\d+)\s+(.+?)\s+([\d\.]+[BKM])\s+(.+)$')
-    start_parsing = False
-    for line in output.splitlines():
-        if "FILES (" in line and "total):" in line:
-            start_parsing = True
-            continue
-        if not start_parsing or not line.strip():
-            continue
-        match = line_regex.match(line)
-        if match:
-            file_id = int(match.group(1))
-            file_path = match.group(4).strip()
-            file_name = os.path.basename(file_path)
-            file_map[file_name] = file_id
+    with open(path, 'rb') as f:
+        data = f.read()
+    if len(data) < 12 or data[:4] != b'PDFT':
+        raise ValueError(f"{path}: not a PDFT file")
+    ver, num_files = struct.unpack('>II', data[4:12])
+    p = 12
+    if ver >= 2:
+        num_rs = struct.unpack('>I', data[p:p+4])[0]; p += 4
+        for _ in range(num_rs):
+            id_len = data[p]; p += 1 + id_len
+            fn_len = data[p]; p += 1 + fn_len
+            p += 4 + 1 + 1 + 2  # expectedSize + flags + fallback + reserved
+    for _ in range(num_files):
+        fid = struct.unpack('>I', data[p:p+4])[0]; p += 4
+        flags = struct.unpack('>I', data[p:p+4])[0]; p += 4
+        p += 8  # offset + size
+        name_len = struct.unpack('>H', data[p:p+2])[0]; p += 2
+        name = data[p:p+name_len].rstrip(b'\0').decode('latin-1'); p += name_len
+        path_len = struct.unpack('>H', data[p:p+2])[0]; p += 2
+        p += path_len
+        if flags & 4:
+            p += 10  # alt-rom tail
+        file_map[name] = fid
+    return file_map
 
-    print(f"Found {len(file_map)} files in vanilla ROM.")
-    _vanilla_rom_file_id_map_cache = file_map
+
+def _vanilla_rom_file_id_map(extra_filetable_paths=None):
+    """Return {filename: fileId} for the vanilla file space.
+
+    Combines the base ROM enumeration (via `pdt rom files --simple`)
+    with any additional filetable.dat overlays passed in
+    `extra_filetable_paths`. Overlays win on key conflict.
+    """
+    global _vanilla_rom_file_id_map_cache
+    if _vanilla_rom_file_id_map_cache is not None and not extra_filetable_paths:
+        return _vanilla_rom_file_id_map_cache
+    if _vanilla_rom_file_id_map_cache is not None:
+        file_map = dict(_vanilla_rom_file_id_map_cache)
+    else:
+        print("Running 'pdt rom files' to generate vanilla file ID map...")
+        try:
+            cmd = [sys.argv[0], 'rom', 'files', '--simple']
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            output = result.stdout
+        except subprocess.CalledProcessError as e:
+            print(f"Error running pdt rom files: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        file_map = {}
+        line_regex = re.compile(r'^\s*(\d+)\s+(.+?)\s+([\d\.]+[BKM])\s+(.+)$')
+        start_parsing = False
+        for line in output.splitlines():
+            if "FILES (" in line and "total):" in line:
+                start_parsing = True
+                continue
+            if not start_parsing or not line.strip():
+                continue
+            match = line_regex.match(line)
+            if match:
+                file_id = int(match.group(1))
+                file_path = match.group(4).strip()
+                file_name = os.path.basename(file_path)
+                file_map[file_name] = file_id
+
+        print(f"Found {len(file_map)} files in vanilla ROM.")
+        _vanilla_rom_file_id_map_cache = file_map
+
+    if extra_filetable_paths:
+        for ftpath in extra_filetable_paths:
+            if not os.path.isfile(ftpath):
+                print(f"  Warning: vanilla filetable overlay not found: {ftpath}", file=sys.stderr)
+                continue
+            overlay = _parse_vanilla_filetable_dat(ftpath)
+            added = sum(1 for k in overlay if k not in file_map)
+            file_map.update(overlay)
+            print(f"  Loaded {len(overlay)} entries ({added} new) from vanilla filetable overlay: {ftpath}")
     return file_map
 
 
@@ -2817,7 +2873,8 @@ def cmd_build_mod_filetable(**kwargs):
     """
     args = kwargs.get('args', [])
     if not args or args[0].startswith('--'):
-        print("Usage: pdt build-mod-filetable <mod-name> [--workspace <dir>] [--output <dir>] [--vanilla-tex-count <N>]",
+        print("Usage: pdt build-mod-filetable <mod-name> [--workspace <dir>] [--output <dir>] "
+              "[--vanilla-tex-count <N>] [--vanilla-filetable <path>]",
               file=sys.stderr)
         sys.exit(1)
 
@@ -2825,6 +2882,7 @@ def cmd_build_mod_filetable(**kwargs):
     workspace = _original_cwd
     output_dir = None
     vanilla_tex_count = 3503  # NUM_TEXTURES default; must match engine constants.h
+    vanilla_filetables = []
 
     i = 1
     while i < len(args):
@@ -2836,6 +2894,9 @@ def cmd_build_mod_filetable(**kwargs):
             i += 2
         elif args[i] == '--vanilla-tex-count' and i + 1 < len(args):
             vanilla_tex_count = int(args[i + 1], 0)
+            i += 2
+        elif args[i] == '--vanilla-filetable' and i + 1 < len(args):
+            vanilla_filetables.append(os.path.join(_original_cwd, os.path.expanduser(args[i + 1])))
             i += 2
         else:
             print(f"Unknown arg: {args[i]}", file=sys.stderr)
@@ -2882,7 +2943,7 @@ def cmd_build_mod_filetable(**kwargs):
         print(f"Resolved {resolved} alt-ROM sources")
 
     # Allocate local file IDs
-    vanilla_map = _vanilla_rom_file_id_map()
+    vanilla_map = _vanilla_rom_file_id_map(extra_filetable_paths=vanilla_filetables or None)
     vanilla_max = max(vanilla_map.values()) if vanilla_map else 0
     next_local_id = max(vanilla_max + 1, 2018)
 
