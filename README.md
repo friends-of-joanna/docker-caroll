@@ -124,14 +124,14 @@ preamble.
 ```toml
 # ~/src/pd/perfect-dark-foj/.pdt.toml
 [env]
-PD          = "/Users/kara/src/pd/perfect-dark-foj"
-PDTOOLS     = "/Users/kara/src/pd/pdtools"
-PD_MODDIR   = "/Users/kara/Library/Application Support/perfectdark-friends-of-joanna/mods"
+PD          = "/Users/catherine/src/pd/perfect-dark-foj"
+PDTOOLS     = "/Users/catherine/src/pd/pdtools"
+PD_MODDIR   = "/Users/catherine/Library/Application Support/perfectdark-friends-of-joanna/mods"
 ROMID       = "ntsc-final"
 
 [remote-build]
 remote      = "linuxbox"
-remote_path = "/home/kara/build/foj-n64"
+remote_path = "/home/catherine/build/foj-n64"
 jobs        = 12
 ssh_opts    = ["-o", "ControlPath=~/.ssh/cm-%r@%h:%p"]
 ```
@@ -149,7 +149,7 @@ For N64 ROM builds, the macOS dev box requires a remote Linux box with the IDO t
 # one-shot, all flags on the CLI
 pdt build-n64-remote \
   --remote linuxbox \
-  --remote-path /home/kara/build/foj-n64 \
+  --remote-path /home/catherine/build/foj-n64 \
   --source ~/src/pd/perfect-dark-foj-n64 \
   --out ~/build-output \
   --jobs 12

@@ -32,7 +32,7 @@ def _make_spec(tmpdir: Path, **overrides):
     out = tmpdir / "out"
     defaults = dict(
         remote="linuxbox",
-        remote_path="/home/kara/build/foj-n64",
+        remote_path="/home/catherine/build/foj-n64",
         source=src,
         out_dir=out,
         rom_id="ntsc-final",
@@ -117,7 +117,7 @@ class ArgvBuilderTests(unittest.TestCase):
         # The remote command must cd into remote_path and invoke pdt
         # psake --tasklist foj.
         remote_sh = argv[-1]
-        self.assertIn("cd /home/kara/build/foj-n64", remote_sh)
+        self.assertIn("cd /home/catherine/build/foj-n64", remote_sh)
         self.assertIn("pdt psake --tasklist foj", remote_sh)
         self.assertIn("set -euo pipefail", remote_sh)
 
@@ -141,7 +141,7 @@ class ArgvBuilderTests(unittest.TestCase):
         self.assertGreater(cp_idx, 0)
         self.assertGreater(psake_idx, cp_idx)
         self.assertIn("~/.config/pdt.toml", remote_sh)
-        self.assertIn("/home/kara/build/foj-n64/.pdt.toml", remote_sh)
+        self.assertIn("/home/catherine/build/foj-n64/.pdt.toml", remote_sh)
 
     def test_ssh_build_omits_cp_when_remote_config_unset(self):
         spec = _make_spec(self.tmp, remote_config=None)
@@ -156,7 +156,7 @@ class ArgvBuilderTests(unittest.TestCase):
             "tar czf /tmp/pd-n64-ntsc-final-TAG1.tgz",
             remote_sh,
         )
-        self.assertIn("-C /home/kara/build/foj-n64", remote_sh)
+        self.assertIn("-C /home/catherine/build/foj-n64", remote_sh)
         self.assertIn("build/ntsc-final/pd.z64", remote_sh)
         self.assertIn("build/ntsc-final/mod", remote_sh)
 
@@ -205,8 +205,8 @@ class OverlayTests(unittest.TestCase):
         argv = prb.build_argv_ssh_mkdir(spec)
         remote_sh = argv[-1]
         self.assertIn("mkdir -p", remote_sh)
-        self.assertIn("/home/kara/build/foj-n64", remote_sh)
-        self.assertIn("/home/kara/build/foj-n64/data/foj", remote_sh)
+        self.assertIn("/home/catherine/build/foj-n64", remote_sh)
+        self.assertIn("/home/catherine/build/foj-n64/data/foj", remote_sh)
 
     def test_mkdir_step_omits_blank_subdir(self):
         ov = prb.Overlay(source=self.assets, dest_subdir="")
@@ -214,7 +214,7 @@ class OverlayTests(unittest.TestCase):
         argv = prb.build_argv_ssh_mkdir(spec)
         # Only the base path is mkdir'd; no empty trailing token.
         self.assertEqual(
-            argv[-1].count("/home/kara/build/foj-n64"), 1)
+            argv[-1].count("/home/catherine/build/foj-n64"), 1)
 
     def test_overlay_rsync_is_additive_no_delete(self):
         ov = prb.Overlay(source=self.assets, dest_subdir="data")
@@ -225,13 +225,13 @@ class OverlayTests(unittest.TestCase):
         self.assertNotIn("--delete", argv)
         self.assertEqual(argv[-2], str(self.assets) + "/")
         self.assertEqual(argv[-1],
-                         "linuxbox:/home/kara/build/foj-n64/data")
+                         "linuxbox:/home/catherine/build/foj-n64/data")
 
     def test_overlay_rsync_to_root_when_no_subdir(self):
         ov = prb.Overlay(source=self.assets)
         spec = _make_spec(self.tmp, overlays=(ov,))
         argv = prb.build_argv_rsync_overlay(spec, ov)
-        self.assertEqual(argv[-1], "linuxbox:/home/kara/build/foj-n64")
+        self.assertEqual(argv[-1], "linuxbox:/home/catherine/build/foj-n64")
 
     def test_overlay_rsync_honors_per_overlay_excludes(self):
         ov = prb.Overlay(source=self.assets, excludes=(".git", "*.md"))

@@ -167,7 +167,7 @@ class RemoteBuildSpec:
         If set, the build step copies this file into
         ``<remote_path>/.pdt.toml`` before invoking ``pdt psake`` so the
         remote build picks up host-appropriate paths (e.g. linuxbox
-        ``/home/catherine/...`` instead of the mac ``/Users/kara/...``).
+        ``/home/catherine/...`` instead of the mac ``/Users/catherine/...``).
         Typical value: ``"~/.config/pdt.toml"``.
     """
 
